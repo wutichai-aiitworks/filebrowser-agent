@@ -1,0 +1,61 @@
+# cargo-deny policy. CI/check: `cargo deny --locked check advisories licenses bans sources`.
+
+[graph]
+# The agent ships for Linux servers (amd64/arm64); macOS for development.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+]
+all-features = false
+
+[advisories]
+# Unmaintained notices fail only for crates we depend on directly.
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+# Permissive licenses plus MPL-2.0 (file-level copyleft; unmodified crates).
+# No GPL / AGPL / LGPL-only / SSPL / BUSL.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "OpenSSL",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    # The agent must use rustls/aws-lc-rs only; never link OpenSSL or ring.
+    { crate = "openssl-sys" },
+    { crate = "native-tls" },
+    { crate = "ring" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

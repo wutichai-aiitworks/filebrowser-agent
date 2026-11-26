@@ -1,8 +1,9 @@
-/filebrowser-agent
+/target/
 /fbhub-dev
 /dist/
+lcov.info
 coverage.out
 .scannerwork/
 .ci-status/
 *.key
-identity/testdata/fuzz/
+**/testdata/fuzz/

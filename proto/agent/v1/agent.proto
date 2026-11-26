@@ -1,14 +1,14 @@
 // filebrowser-agent wire protocol, v1.
 //
 // Direction: the agent dials the control plane (CP) over mutually pinned
-// TLS 1.3, then serves this service over yamux streams that only the CP may
-// open. The CP runs no gRPC server; the agent can never invoke the CP.
+// TLS 1.3, then serves this service as the HTTP/2 server on that same connection, so only the CP may
+// open streams. The CP runs no gRPC server; the agent can never invoke the CP.
 // Even liveness (Heartbeat) is a CP-initiated call the agent answers.
 syntax = "proto3";
 
 package fbagent.v1;
 
-option go_package = "github.com/wutichai-aiitworks/filebrowser-agent/gen/agent/v1;agentv1";
+option go_package = "github.com/wutichai-aiitworks/filebrowser-agent/cp-go/gen/agent/v1;agentv1";
 
 service Agent {
   // Hello returns the agent's identity and runtime facts. The CP checks
@@ -45,5 +45,5 @@ message HeartbeatRequest {
 message HeartbeatEvent {
   uint64 seq = 1;
   int64 time_unix_ms = 2;
-  uint32 goroutines = 3;
+  uint32 tasks = 3; // live runtime tasks (goroutines in Go, tokio tasks in Rust)
 }

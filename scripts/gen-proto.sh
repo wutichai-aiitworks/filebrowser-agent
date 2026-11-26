@@ -3,9 +3,9 @@
 # need protoc.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-rm -rf gen
-mkdir -p gen
+rm -rf cp-go/gen
+mkdir -p cp-go/gen
 protoc -I proto \
-  --go_out=gen --go_opt=paths=source_relative \
-  --go-grpc_out=gen --go-grpc_opt=paths=source_relative \
+  --go_out=cp-go/gen --go_opt=paths=source_relative \
+  --go-grpc_out=cp-go/gen --go-grpc_opt=paths=source_relative \
   proto/agent/v1/agent.proto
