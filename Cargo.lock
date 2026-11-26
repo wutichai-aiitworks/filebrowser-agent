@@ -273,12 +273,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fbagent-core"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "data-encoding",
+ "rcgen",
+ "rustls",
+ "rustls-webpki",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "fbhub"
+version = "0.1.0"
+dependencies = [
+ "fbagent-core",
+ "filebrowser-agent",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "prost",
+ "rcgen",
+ "rustls",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "filebrowser-agent"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "data-encoding",
+ "fbagent-core",
  "gethostname",
  "http-body-util",
  "hyper",
@@ -286,9 +327,7 @@ dependencies = [
  "prost",
  "rcgen",
  "rustls",
- "rustls-webpki",
  "serde",
- "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -518,6 +557,12 @@ dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
 ]
+
+[[package]]
+name = "ipnet"
+version = "2.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "itertools"

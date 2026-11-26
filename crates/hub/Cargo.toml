@@ -1,0 +1,38 @@
+[package]
+name = "fbhub"
+description = "Control-plane hub: accepts filebrowser-agent connections and serves filebrowser a local control API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fbagent-core.workspace = true
+hyper = { workspace = true, features = ["client", "server"] }
+hyper-util.workspace = true
+ipnet.workspace = true
+prost.workspace = true
+rustls.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+filebrowser-agent.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

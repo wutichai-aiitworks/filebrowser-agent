@@ -1,0 +1,60 @@
+// fbhub local control API, v1.
+//
+// Spoken only over fbhub's Unix socket, by filebrowser (and the `fbhub`
+// CLI). It is never exposed on a network. fbhub checks the caller's uid
+// against `control.allow_uids` on every connection, and the socket lives in
+// an owner-only directory. File operations are added in P2 (read-only) and
+// P3 (write, no delete in v1); each is forwarded to exactly one agent.
+syntax = "proto3";
+
+package fbhub.v1;
+
+service Hub {
+  // Status returns the hub's own pin (what agents must be configured with)
+  // and its version.
+  rpc Status(StatusRequest) returns (StatusResponse);
+
+  // ListAgents returns every live, authenticated agent session.
+  rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse);
+
+  // Disconnect closes an agent's session (for example after revocation).
+  // A still-enrolled agent reconnects after its backoff.
+  rpc Disconnect(DisconnectRequest) returns (DisconnectResponse);
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  string hub_pin = 1;
+  string version = 2;
+  uint32 sessions = 3;
+}
+
+message ListAgentsRequest {}
+
+message AgentInfo {
+  // Derived from the TLS peer key and verified against Hello.
+  string agent_id = 1;
+  string pin = 2;
+  string remote_addr = 3;
+  // Self-reported by the agent in Hello: display only, never a trust input.
+  string agent_version = 4;
+  string os = 5;
+  string arch = 6;
+  string hostname = 7;
+  int64 connected_unix_ms = 8;
+  // 0 until the first heartbeat arrives.
+  int64 last_heartbeat_unix_ms = 9;
+}
+
+message ListAgentsResponse {
+  repeated AgentInfo agents = 1;
+}
+
+message DisconnectRequest {
+  string agent_id = 1;
+}
+
+message DisconnectResponse {
+  bool was_connected = 1;
+}

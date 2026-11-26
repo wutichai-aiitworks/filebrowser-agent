@@ -1,0 +1,206 @@
+//! The local control API (`fbhub.v1.Hub`) that filebrowser calls. It is
+//! served only on a Unix socket, never on a network. Three layers guard it:
+//!
+//!   1. **Kernel peer credentials.** Every connection's uid (`SO_PEERCRED` /
+//!      `getpeereid`) must be in `allow_uids`, or the connection is dropped
+//!      before a single HTTP/2 byte. This is the actual authorization.
+//!   2. **Directory.** The socket's parent directory must exist, must not be
+//!      accessible by "other", and must not be writable by group, so no
+//!      unprivileged user can reach the socket or swap it for their own.
+//!   3. **Socket mode 0660.** filebrowser may run under a different uid that
+//!      shares the directory's group.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use fbagent_core::limits::{MAX_CONCURRENT_STREAMS, MAX_HEADER_BYTES, MAX_MSG_BYTES};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+use tokio::net::{UnixListener, UnixStream};
+use tokio_util::sync::CancellationToken;
+use tonic::codegen::http::Uri;
+use tonic::{Request, Response, Status};
+
+use crate::h2::{self, H2Channel};
+use crate::hub::Hub;
+use crate::pb::hub::hub_client::HubClient;
+use crate::pb::hub::hub_server::{Hub as HubApi, HubServer};
+use crate::pb::hub::{
+    AgentInfo, DisconnectRequest, DisconnectResponse, ListAgentsRequest, ListAgentsResponse,
+    StatusRequest, StatusResponse,
+};
+
+/// Where and to whom the control API is served.
+#[derive(Debug, Clone)]
+pub struct ControlConfig {
+    pub socket: PathBuf,
+    /// Uids allowed to connect (filebrowser's, and root's for the CLI).
+    pub allow_uids: Vec<u32>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControlError {
+    #[error("control.allow_uids must list at least one uid")]
+    NoUids,
+    #[error(
+        "{0}: the socket directory must exist, be closed to other users and not group-writable (e.g. chmod 750)"
+    )]
+    DirPerms(String),
+    #[error("{0} exists and is not a socket; refusing to replace it")]
+    NotSocket(String),
+    #[error("{0}: {1}")]
+    Io(String, std::io::Error),
+    #[error("http/2: {0}")]
+    Http(#[from] hyper::Error),
+}
+
+/// A bound control socket; serve it with [`ControlListener::serve`].
+#[derive(Debug)]
+pub struct ControlListener {
+    ln: UnixListener,
+    cfg: ControlConfig,
+}
+
+/// Binds the control socket after checking `cfg`. Done before the hub
+/// accepts agents, so a misconfiguration stops startup.
+pub fn bind(cfg: ControlConfig) -> Result<ControlListener, ControlError> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    if cfg.allow_uids.is_empty() {
+        return Err(ControlError::NoUids);
+    }
+    let shown = cfg.socket.display().to_string();
+    let io = |e| ControlError::Io(shown.clone(), e);
+    let parent = cfg
+        .socket
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir_ok =
+        std::fs::metadata(parent).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o027 == 0);
+    if !dir_ok {
+        return Err(ControlError::DirPerms(parent.display().to_string()));
+    }
+    match std::fs::symlink_metadata(&cfg.socket) {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(&cfg.socket).map_err(io)?,
+        Ok(_) => return Err(ControlError::NotSocket(shown)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
+    let ln = UnixListener::bind(&cfg.socket).map_err(io)?;
+    std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o660)).map_err(io)?;
+    Ok(ControlListener { ln, cfg })
+}
+
+impl ControlListener {
+    /// Serves the control API until `cancel`, then removes the socket.
+    pub async fn serve(self, hub: Arc<Hub>, cancel: CancellationToken) {
+        let svc = HubServer::new(ControlService { hub })
+            .max_decoding_message_size(MAX_MSG_BYTES)
+            .max_encoding_message_size(MAX_MSG_BYTES);
+        loop {
+            let stream = tokio::select! {
+                () = cancel.cancelled() => break,
+                r = self.ln.accept() => match r {
+                    Ok((s, _)) => s,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "control accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+            };
+            match stream.peer_cred() {
+                Ok(c) if self.cfg.allow_uids.contains(&c.uid()) => {}
+                Ok(c) => {
+                    tracing::warn!(uid = c.uid(), "control connection refused: uid not allowed");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "control connection refused: no peer credentials");
+                    continue;
+                }
+            }
+            let (svc, cancel) = (svc.clone(), cancel.clone());
+            tokio::spawn(async move {
+                let mut http2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                http2
+                    .timer(TokioTimer::new())
+                    .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
+                    .max_header_list_size(MAX_HEADER_BYTES);
+                let conn =
+                    http2.serve_connection(TokioIo::new(stream), TowerToHyperService::new(svc));
+                tokio::select! {
+                    () = cancel.cancelled() => {}
+                    r = conn => if let Err(e) = r {
+                        tracing::debug!(error = %e, "control connection ended");
+                    },
+                }
+            });
+        }
+        let _ = std::fs::remove_file(&self.cfg.socket);
+    }
+}
+
+/// Connects a control client (used by the `fbhub` CLI and tests;
+/// filebrowser uses its own client generated from `proto/hub/v1`).
+pub async fn connect(socket: &Path) -> Result<HubClient<H2Channel>, ControlError> {
+    let s = UnixStream::connect(socket)
+        .await
+        .map_err(|e| ControlError::Io(socket.display().to_string(), e))?;
+    let (chan, conn) = h2::handshake(s).await?;
+    tokio::spawn(conn); // ends when the last client clone is dropped
+    Ok(HubClient::with_origin(
+        chan,
+        Uri::from_static("http://fbhub"),
+    ))
+}
+
+struct ControlService {
+    hub: Arc<Hub>,
+}
+
+#[tonic::async_trait]
+impl HubApi for ControlService {
+    async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
+        Ok(Response::new(StatusResponse {
+            hub_pin: self.hub.pin().to_string(),
+            version: crate::VERSION.to_string(),
+            sessions: u32::try_from(self.hub.sessions().len()).unwrap_or(u32::MAX),
+        }))
+    }
+
+    async fn list_agents(
+        &self,
+        _: Request<ListAgentsRequest>,
+    ) -> Result<Response<ListAgentsResponse>, Status> {
+        let agents = self
+            .hub
+            .sessions()
+            .iter()
+            .map(|s| AgentInfo {
+                agent_id: s.agent_id.clone(),
+                pin: s.pin.to_string(),
+                remote_addr: s.remote.to_string(),
+                agent_version: s.hello.agent_version.clone(),
+                os: s.hello.os.clone(),
+                arch: s.hello.arch.clone(),
+                hostname: s.hello.hostname.clone(),
+                connected_unix_ms: s.connected_unix_ms,
+                last_heartbeat_unix_ms: s.last_heartbeat_unix_ms(),
+            })
+            .collect();
+        Ok(Response::new(ListAgentsResponse { agents }))
+    }
+
+    async fn disconnect(
+        &self,
+        req: Request<DisconnectRequest>,
+    ) -> Result<Response<DisconnectResponse>, Status> {
+        let id = &req.get_ref().agent_id;
+        let was_connected = self.hub.disconnect(id);
+        tracing::info!(agent = %id, was_connected, "disconnect requested over control API");
+        Ok(Response::new(DisconnectResponse { was_connected }))
+    }
+}

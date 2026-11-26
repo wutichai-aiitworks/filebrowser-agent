@@ -1,0 +1,41 @@
+[package]
+name = "filebrowser-agent"
+description = "Agent that exposes a host's files to a filebrowser control plane over pinned TLS 1.3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fbagent-core.workspace = true
+aws-lc-rs.workspace = true
+gethostname.workspace = true
+hyper = { workspace = true, features = ["server"] }
+hyper-util.workspace = true
+prost.workspace = true
+rustls.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+rcgen.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

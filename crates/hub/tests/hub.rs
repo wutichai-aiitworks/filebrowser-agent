@@ -1,0 +1,477 @@
+//! The hub against the real agent (filebrowser-agent's library), plus
+//! hand-built hostile peers for every refusal path.
+
+// Test-only crate: helpers may unwrap; failures should panic loudly.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fbagent_core::identity::{NodeKey, Pin};
+use fbagent_core::tls::{self, ALPN, PinnedServerVerifier};
+use fbhub::h2;
+use fbhub::hub::{Hub, HubConfig, HubError, Session};
+use fbhub::pb::agent::HelloRequest;
+use fbhub::pb::agent::agent_client::AgentClient;
+use filebrowser_agent::agent::{Agent, AgentError};
+use filebrowser_agent::service::pb as apb;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::service::TowerToHyperService;
+use ipnet::IpNet;
+use rustls::ClientConfig;
+use rustls::client::ResolvesClientCert;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::sign::CertifiedKey;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_util::sync::CancellationToken;
+use tonic::codegen::http::Uri;
+use tonic::{Request, Response, Status};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+fn key() -> NodeKey {
+    NodeKey::generate().unwrap()
+}
+
+fn loopback() -> Vec<IpNet> {
+    vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()]
+}
+
+/// A hub on a loopback port that admits exactly `agents`.
+async fn start_hub(
+    allow: Vec<IpNet>,
+    agents: &[Pin],
+    heartbeat: Option<Duration>,
+) -> (Arc<Hub>, String) {
+    let enrolled = agents.to_vec();
+    let hub = Hub::new(HubConfig {
+        key: key(),
+        authorize: Arc::new(move |p: &Pin| enrolled.iter().any(|q| q.ct_eq(p))),
+        allow,
+        max_handshakes: 0,
+        heartbeat,
+    })
+    .unwrap();
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap().to_string();
+    let h = hub.clone();
+    tokio::spawn(async move { h.serve(ln).await });
+    (hub, addr)
+}
+
+fn agent(addr: &str, hub: &Hub, k: &NodeKey) -> Agent {
+    Agent::new(addr.to_string(), hub.pin().clone(), k, "test".into()).unwrap()
+}
+
+fn connect(agent: Agent, cancel: &CancellationToken) -> JoinHandle<Result<(), AgentError>> {
+    let c = cancel.clone();
+    tokio::spawn(async move { agent.connect_once(&c).await })
+}
+
+async fn finish<T>(h: JoinHandle<T>) -> T {
+    tokio::time::timeout(WAIT, h)
+        .await
+        .expect("task did not finish")
+        .unwrap()
+}
+
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_session(hub: &Hub, id: &str, not: Option<&Arc<Session>>) -> Arc<Session> {
+    let mut got = None;
+    wait_for("session", || {
+        got = hub
+            .session(id)
+            .filter(|s| not.is_none_or(|n| !Arc::ptr_eq(s, n)));
+        got.is_some()
+    })
+    .await;
+    got.unwrap()
+}
+
+async fn closed(s: &Session) {
+    tokio::time::timeout(WAIT, s.closed())
+        .await
+        .expect("session was not closed");
+}
+
+#[tokio::test]
+async fn session_hello_heartbeat_and_close() {
+    let ak = key();
+    let (hub, addr) = start_hub(loopback(), &[ak.pin()], Some(Duration::from_secs(1))).await;
+    let cancel = CancellationToken::new();
+    let run = connect(agent(&addr, &hub, &ak), &cancel);
+
+    let s = wait_session(&hub, &ak.pin().agent_id(), None).await;
+    assert_eq!(s.pin, ak.pin());
+    assert!(s.remote.ip().is_loopback());
+    assert_eq!(s.hello.agent_version, "test");
+    assert_eq!(s.hello.agent_id, s.agent_id);
+    assert!(s.connected_unix_ms > 0);
+
+    // The hub can call into the agent over the session.
+    let again = s
+        .client()
+        .hello(HelloRequest {
+            protocol_version: 1,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(again.agent_id, s.agent_id);
+    wait_for("first heartbeat", || s.last_heartbeat_unix_ms() > 0).await;
+
+    cancel.cancel();
+    assert!(finish(run).await.is_ok());
+    closed(&s).await;
+    wait_for("session removed", || hub.sessions().is_empty()).await;
+}
+
+#[tokio::test]
+async fn agent_rejects_wrong_hub_pin() {
+    let ak = key();
+    let (hub, addr) = start_hub(loopback(), &[ak.pin()], None).await;
+    let a = Agent::new(addr, key().pin(), &ak, "t".into()).unwrap();
+    let err = finish(connect(a, &CancellationToken::new()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("does not match pinned"), "{err}");
+    assert!(hub.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn hub_rejects_unenrolled_agent() {
+    let (hub, addr) = start_hub(loopback(), &[key().pin()], None).await;
+    let res = finish(connect(
+        agent(&addr, &hub, &key()),
+        &CancellationToken::new(),
+    ))
+    .await;
+    assert!(res.is_err(), "unenrolled agent got a session");
+    assert!(hub.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn source_not_allowed_is_closed_before_tls() {
+    let ak = key();
+    let (hub, addr) = start_hub(vec!["10.0.0.0/8".parse().unwrap()], &[ak.pin()], None).await;
+    let res = finish(connect(agent(&addr, &hub, &ak), &CancellationToken::new())).await;
+    assert!(res.is_err());
+    assert!(hub.sessions().is_empty());
+}
+
+// ---- hostile TLS clients -------------------------------------------------
+
+fn good_client(k: &NodeKey, hub: &Hub) -> ClientConfig {
+    let (cert, der) = k.tls_identity().unwrap();
+    tls::client_config(cert, der, hub.pin().clone()).unwrap()
+}
+
+fn builder(hub: &Hub) -> rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert> {
+    ClientConfig::builder_with_provider(tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(hub.pin().clone())))
+}
+
+#[derive(Debug)]
+struct FixedClientCert(Arc<CertifiedKey>);
+
+impl ResolvesClientCert for FixedClientCert {
+    fn resolve(&self, _: &[&[u8]], _: &[rustls::SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+fn certified(cert: CertificateDer<'static>, signing: PrivateKeyDer<'static>) -> Arc<CertifiedKey> {
+    let sk = tls::provider()
+        .key_provider
+        .load_private_key(signing)
+        .unwrap();
+    Arc::new(CertifiedKey::new(vec![cert], sk))
+}
+
+async fn dial(addr: &str, cfg: ClientConfig) -> std::io::Result<TlsStream<TcpStream>> {
+    let tcp = TcpStream::connect(addr).await?;
+    let name = ServerName::try_from("fbhub").unwrap();
+    TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await
+}
+
+/// Completes a handshake with `cfg` and reports whether the hub accepted
+/// it: an accepted agent immediately receives the hub's HTTP/2 client
+/// preface ("PRI * HTTP/2.0"); a refused one gets an alert or EOF.
+async fn probe(addr: &str, cfg: ClientConfig) -> bool {
+    let Ok(mut s) = dial(addr, cfg).await else {
+        return false;
+    };
+    let mut buf = [0u8; 3];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut buf)).await,
+        Ok(Ok(_)) if &buf == b"PRI"
+    )
+}
+
+#[tokio::test]
+async fn hub_tls_policy() {
+    let ak = key();
+    let (hub, addr) = start_hub(loopback(), &[ak.pin()], None).await;
+
+    assert!(
+        probe(&addr, good_client(&ak, &hub)).await,
+        "control case refused"
+    );
+
+    let mut no_cert = builder(&hub).with_no_client_auth();
+    no_cert.alpn_protocols = vec![ALPN.to_vec()];
+    assert!(!probe(&addr, no_cert).await, "no client certificate");
+
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let ec = rcgen::CertificateParams::new(Vec::<String>::new())
+        .unwrap()
+        .self_signed(&kp)
+        .unwrap();
+    let mut ecdsa = builder(&hub)
+        .with_client_auth_cert(
+            vec![ec.der().clone()],
+            PrivateKeyDer::Pkcs8(kp.serialize_der().into()),
+        )
+        .unwrap();
+    ecdsa.alpn_protocols = vec![ALPN.to_vec()];
+    assert!(!probe(&addr, ecdsa).await, "ECDSA client certificate");
+
+    let mut h2_only = good_client(&ak, &hub);
+    h2_only.alpn_protocols = vec![b"h2".to_vec()];
+    assert!(!probe(&addr, h2_only).await, "wrong ALPN");
+
+    let mut no_alpn = good_client(&ak, &hub);
+    no_alpn.alpn_protocols.clear();
+    assert!(!probe(&addr, no_alpn).await, "no ALPN");
+    // TLS 1.2 cannot even be offered: rustls is built without it (both ends).
+}
+
+/// The attacker holds an enrolled agent's certificate (it is not secret)
+/// but not its private key. The pin matches; only the CertificateVerify
+/// possession check stops it.
+#[tokio::test]
+async fn rejects_agent_cert_without_its_key() {
+    let ak = key();
+    let (hub, addr) = start_hub(loopback(), &[ak.pin()], None).await;
+    let (cert, _) = ak.tls_identity().unwrap();
+    let (_, attacker) = key().tls_identity().unwrap();
+    let mut cfg = builder(&hub)
+        .with_client_cert_resolver(Arc::new(FixedClientCert(certified(cert, attacker))));
+    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    assert!(
+        !probe(&addr, cfg).await,
+        "hub accepted an agent that cannot prove key possession"
+    );
+    assert!(hub.sessions().is_empty());
+}
+
+/// A malicious enrolled agent completes a valid handshake and then tries to
+/// act as a gRPC client towards the hub. The hub serves no RPCs, so the
+/// call must fail and no session may result.
+#[tokio::test]
+async fn agent_cannot_call_hub() {
+    let ak = key();
+    let (hub, addr) = start_hub(loopback(), &[ak.pin()], None).await;
+    let tls = dial(&addr, good_client(&ak, &hub)).await.unwrap();
+    let (chan, conn) = h2::handshake(tls).await.unwrap();
+    tokio::spawn(conn);
+    let mut c = AgentClient::with_origin(chan, Uri::from_static("http://hub"));
+    let res = tokio::time::timeout(
+        WAIT,
+        c.hello(HelloRequest {
+            protocol_version: 1,
+        }),
+    )
+    .await
+    .expect("call neither failed nor succeeded");
+    assert!(res.is_err(), "agent invoked an RPC on the hub");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(hub.sessions().is_empty());
+}
+
+// ---- a lying agent ---------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Beat {
+    Refuse,
+    Silent,
+}
+
+#[derive(Clone)]
+struct Liar {
+    hello: apb::HelloResponse,
+    beat: Beat,
+}
+
+#[tonic::async_trait]
+impl apb::agent_server::Agent for Liar {
+    async fn hello(
+        &self,
+        _: Request<apb::HelloRequest>,
+    ) -> Result<Response<apb::HelloResponse>, Status> {
+        Ok(Response::new(self.hello.clone()))
+    }
+
+    type HeartbeatStream = tokio_stream::Pending<Result<apb::HeartbeatEvent, Status>>;
+
+    async fn heartbeat(
+        &self,
+        _: Request<apb::HeartbeatRequest>,
+    ) -> Result<Response<Self::HeartbeatStream>, Status> {
+        match self.beat {
+            Beat::Refuse => Err(Status::unimplemented("no")),
+            Beat::Silent => Ok(Response::new(tokio_stream::pending())),
+        }
+    }
+}
+
+/// Serves `liar` as an enrolled agent; resolves when the hub drops it.
+async fn serve_liar(addr: &str, hub: &Hub, ak: &NodeKey, liar: Liar) -> JoinHandle<()> {
+    let tls = dial(addr, good_client(ak, hub)).await.unwrap();
+    tokio::spawn(async move {
+        let svc = TowerToHyperService::new(apb::agent_server::AgentServer::new(liar));
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(tls), svc)
+            .await;
+    })
+}
+
+fn truthful(ak: &NodeKey) -> apb::HelloResponse {
+    apb::HelloResponse {
+        protocol_version: 1,
+        agent_id: ak.pin().agent_id(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn hub_verifies_hello() {
+    let ak = key();
+    for (name, hello) in [
+        (
+            "spoofed agent id",
+            apb::HelloResponse {
+                agent_id: key().pin().agent_id(),
+                ..truthful(&ak)
+            },
+        ),
+        (
+            "unknown protocol",
+            apb::HelloResponse {
+                protocol_version: 99,
+                ..truthful(&ak)
+            },
+        ),
+        ("empty hello", apb::HelloResponse::default()),
+    ] {
+        let (hub, addr) = start_hub(loopback(), &[ak.pin()], None).await;
+        let liar = Liar {
+            hello,
+            beat: Beat::Silent,
+        };
+        tokio::time::timeout(WAIT, serve_liar(&addr, &hub, &ak, liar).await)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: hub did not drop the lying agent"))
+            .unwrap();
+        assert!(hub.sessions().is_empty(), "{name}: registered");
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_refused_or_silent_closes_session() {
+    let ak = key();
+    for beat in [Beat::Refuse, Beat::Silent] {
+        let (hub, addr) = start_hub(loopback(), &[ak.pin()], Some(Duration::from_secs(1))).await;
+        let liar = Liar {
+            hello: truthful(&ak),
+            beat,
+        };
+        let served = serve_liar(&addr, &hub, &ak, liar).await;
+        if matches!(beat, Beat::Silent) {
+            // Refused closes too fast to observe; silent lasts 3 missed 1 s
+            // intervals. Either way the agent's connection must be dropped:
+            // without the watch it would stay up and `finish` would time out.
+            let s = wait_session(&hub, &ak.pin().agent_id(), None).await;
+            closed(&s).await;
+        }
+        finish(served).await;
+        wait_for("session removed", || hub.sessions().is_empty()).await;
+    }
+}
+
+// ---- session lifecycle -----------------------------------------------------
+
+#[tokio::test]
+async fn reconnect_replaces_session() {
+    let ak = key();
+    let (hub, addr) = start_hub(loopback(), &[ak.pin()], None).await;
+    let id = ak.pin().agent_id();
+    let first = connect(agent(&addr, &hub, &ak), &CancellationToken::new());
+    let s1 = wait_session(&hub, &id, None).await;
+
+    let cancel = CancellationToken::new();
+    let second = connect(agent(&addr, &hub, &ak), &cancel);
+    let s2 = wait_session(&hub, &id, Some(&s1)).await;
+    closed(&s1).await;
+    assert!(matches!(finish(first).await, Err(AgentError::Closed)));
+    assert!(!s2.is_closed());
+    cancel.cancel();
+    assert!(finish(second).await.is_ok());
+}
+
+#[tokio::test]
+async fn disconnect_and_run_reconnects() {
+    let ak = key();
+    let (hub, addr) = start_hub(loopback(), &[ak.pin()], None).await;
+    let id = ak.pin().agent_id();
+    let cancel = CancellationToken::new();
+    let a = agent(&addr, &hub, &ak);
+    let c = cancel.clone();
+    let run = tokio::spawn(async move { a.run(c).await });
+
+    let s1 = wait_session(&hub, &id, None).await;
+    assert!(hub.disconnect(&id));
+    closed(&s1).await;
+    wait_session(&hub, &id, Some(&s1)).await; // after the 0.5–1 s backoff
+    assert!(!hub.disconnect("nobody"));
+
+    cancel.cancel();
+    finish(run).await;
+}
+
+#[tokio::test]
+async fn close_ends_sessions_and_serving() {
+    let ak = key();
+    let (hub, addr) = start_hub(loopback(), &[ak.pin()], None).await;
+    let run = connect(agent(&addr, &hub, &ak), &CancellationToken::new());
+    let s = wait_session(&hub, &ak.pin().agent_id(), None).await;
+
+    hub.close();
+    closed(&s).await;
+    assert!(hub.sessions().is_empty());
+    assert!(finish(run).await.is_err());
+    hub.close(); // idempotent
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert!(matches!(hub.serve(ln).await, Err(HubError::Closed)));
+}

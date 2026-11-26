@@ -2,8 +2,8 @@
 # The agent runs as the unprivileged "fbagent" user and can only read this.
 key = "/var/lib/filebrowser-agent/agent.key"   # created by: filebrowser-agent keygen
 
-[cp]
-# Control plane agent listener on the WireGuard / VPN network only.
+[hub]
+# fbhub's agent listener, on the WireGuard / VPN network only.
 address = "10.8.0.1:8443"
-# Control plane SPKI pin; compare with what filebrowser shows before saving.
-pin = "sha256:REPLACE_WITH_CP_PIN"
+# fbhub's SPKI pin (`fbhub status` or `fbhub fingerprint`); compare it out of band.
+pin = "sha256:REPLACE_WITH_HUB_PIN"

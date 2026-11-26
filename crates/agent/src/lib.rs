@@ -1,0 +1,13 @@
+//! filebrowser-agent: exposes this host's files to a filebrowser control
+//! plane (fbhub) over an outbound, mutually pinned TLS 1.3 connection.
+//!
+//! Design and threat model: `filebrowser/docs/features/agents.md`.
+
+pub mod agent;
+pub mod config;
+pub mod service;
+
+pub use fbagent_core::{identity, limits, tls};
+
+/// Release version, baked in by build.rs from `VERSION` ("dev" locally).
+pub const VERSION: &str = env!("APP_VERSION");

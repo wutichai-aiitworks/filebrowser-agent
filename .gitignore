@@ -1,9 +1,6 @@
 /target/
-/fbhub-dev
 /dist/
 lcov.info
-coverage.out
 .scannerwork/
 .ci-status/
 *.key
-**/testdata/fuzz/

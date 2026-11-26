@@ -1,0 +1,21 @@
+# /etc/fbhub/hub.toml — owner root:root, mode 0644.
+# fbhub runs as the unprivileged "fbhub" user and can only read this.
+key    = "/var/lib/fbhub/hub.key"   # created by: fbhub keygen
+listen = "10.8.0.1:8443"            # the hub's WireGuard/VPN address; 0.0.0.0 is refused
+allow  = ["10.8.0.0/24"]            # agent source prefixes, checked before TLS; /0 is refused
+
+# Enrolled agent pins (each agent prints its own: `filebrowser-agent fingerprint`).
+# P0 only: P1 replaces this list with the enrollment store (pending -> approve -> revoke).
+agents = [
+  # "sha256:…",
+]
+
+# max_handshakes = 32   # concurrent in-flight handshakes
+# heartbeat_secs = 15   # a session silent for 3 intervals is closed
+
+[control]
+# Local API for filebrowser. The directory must be closed to "other" and not
+# group-writable, e.g. /run/fbhub owned fbhub:fbhub-ctl mode 0750, with
+# filebrowser in group fbhub-ctl. The socket itself is created 0660.
+socket     = "/run/fbhub/control.sock"
+allow_uids = [998]                  # filebrowser's uid (add 0 for root's CLI use)
