@@ -1,0 +1,8 @@
+# /etc/filebrowser-agent/agent.yaml — owner root:root, mode 0644.
+# The agent runs as the unprivileged "fbagent" user and can only read this.
+key: /var/lib/filebrowser-agent/agent.key   # created by: filebrowser-agent keygen
+cp:
+  # Control plane agent listener, reached over the VPN / WireGuard network only.
+  address: 10.8.0.1:8443
+  # Control plane SPKI pin; compare with what filebrowser shows before saving.
+  pin: "sha256:REPLACE_WITH_CP_PIN"

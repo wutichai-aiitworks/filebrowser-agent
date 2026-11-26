@@ -1,0 +1,8 @@
+/filebrowser-agent
+/fbhub-dev
+/dist/
+coverage.out
+.scannerwork/
+.ci-status/
+*.key
+identity/testdata/fuzz/
