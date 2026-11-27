@@ -3,6 +3,12 @@
 //! connection. The CP is the HTTP/2 client; in HTTP/2 only clients open
 //! streams, so the agent cannot start a request towards the CP. The agent
 //! never listens on a network socket.
+//!
+//! Two kinds of connection, told apart by ALPN:
+//! - a session (`fbagent/1`, [`Agent::run`]) of an active agent, which ends
+//!   for good when the hub sends `Revoke`;
+//! - a one-shot enrollment (`fbagent-enroll/1`, [`Agent::enroll`]), on
+//!   which the hub asks for the token and reports the outcome.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,21 +18,28 @@ use hyper_util::service::TowerToHyperService;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
-use crate::service::AgentService;
 use crate::service::pb::agent_server::AgentServer;
+use crate::service::{AgentService, Event};
+use fbagent_core::enroll::EnrollToken;
 use fbagent_core::identity::{NodeKey, Pin};
 use fbagent_core::limits::{
     HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_CONCURRENT_STREAMS,
     MAX_HEADER_BYTES, MAX_MSG_BYTES,
 };
-use fbagent_core::tls::{self, ALPN};
+use fbagent_core::tls::{self, ALPN, ENROLL_ALPN};
 
 /// Reconnect backoff bounds.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// How long the agent keeps serving after a final event, so its answer
+/// reaches the hub before the connection is dropped.
+pub const FINAL_GRACE: Duration = Duration::from_secs(2);
+/// Bound on a whole enrollment attempt.
+pub const ENROLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why a session attempt ended.
 #[derive(Debug, thiserror::Error)]
@@ -37,14 +50,37 @@ pub enum AgentError {
     Tls(#[from] rustls::Error),
     #[error("{0} timed out")]
     Timeout(&'static str),
-    #[error("control plane did not negotiate ALPN fbagent/1")]
+    #[error("control plane did not negotiate the expected ALPN")]
     Alpn,
     #[error("http/2: {0}")]
     Http(#[from] hyper::Error),
     #[error("session closed by control plane")]
     Closed,
+    #[error("revoked by the control plane")]
+    Revoked,
+    #[error("enrollment refused by the control plane: {0}")]
+    Refused(String),
+    #[error("control plane recorded agent {got}, but this key is {want}")]
+    WrongId { got: String, want: String },
+    #[error("cancelled")]
+    Cancelled,
     #[error(transparent)]
     Identity(#[from] fbagent_core::identity::IdentityError),
+}
+
+/// How [`Agent::run`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// `cancel` fired (shutdown signal).
+    Cancelled,
+    /// The hub revoked this agent; it must not reconnect.
+    Revoked,
+}
+
+/// How a connection ended, short of an error.
+enum Ended {
+    Cancelled,
+    Event(Event),
 }
 
 /// A configured agent.
@@ -53,6 +89,8 @@ pub struct Agent {
     tls: Arc<ClientConfig>,
     id: String,
     version: String,
+    /// Set when this agent only enrolls.
+    enroll: Option<EnrollToken>,
 }
 
 impl Agent {
@@ -64,12 +102,36 @@ impl Agent {
         version: String,
     ) -> Result<Self, AgentError> {
         let (cert, der) = key.tls_identity()?;
-        let tls = Arc::new(tls::client_config(cert, der, hub_pin)?);
+        let tls = Arc::new(tls::client_config(cert, der, hub_pin, ALPN)?);
         Ok(Self {
             hub_address,
             tls,
             id: key.pin().agent_id(),
             version,
+            enroll: None,
+        })
+    }
+
+    /// An agent that enrolls `key` with `token` (see [`Agent::enroll`]).
+    /// It pins the hub key carried in the token before sending anything.
+    pub fn enrolling(
+        token: EnrollToken,
+        key: &NodeKey,
+        version: String,
+    ) -> Result<Self, AgentError> {
+        let (cert, der) = key.tls_identity()?;
+        let tls = Arc::new(tls::client_config(
+            cert,
+            der,
+            token.hub_pin.clone(),
+            ENROLL_ALPN,
+        )?);
+        Ok(Self {
+            hub_address: token.address.clone(),
+            tls,
+            id: key.pin().agent_id(),
+            version,
+            enroll: Some(token),
         })
     }
 
@@ -78,16 +140,20 @@ impl Agent {
         &self.id
     }
 
-    /// Keeps a session to the CP until `cancel` fires, reconnecting with
-    /// jittered exponential backoff. The backoff resets after a session
-    /// that lasted longer than `BACKOFF_MAX`.
-    pub async fn run(&self, cancel: CancellationToken) {
+    /// Keeps a session to the CP until `cancel` fires or the hub revokes
+    /// this agent, reconnecting with jittered exponential backoff. The
+    /// backoff resets after a session that lasted longer than `BACKOFF_MAX`.
+    pub async fn run(&self, cancel: CancellationToken) -> Stopped {
         let mut backoff = BACKOFF_MIN;
         loop {
             let start = Instant::now();
             let res = self.connect_once(&cancel).await;
             if cancel.is_cancelled() {
-                return;
+                return Stopped::Cancelled;
+            }
+            if matches!(res, Err(AgentError::Revoked)) {
+                tracing::warn!("revoked by the control plane; not reconnecting");
+                return Stopped::Revoked;
             }
             if start.elapsed() > BACKOFF_MAX {
                 backoff = BACKOFF_MIN;
@@ -100,7 +166,7 @@ impl Agent {
                 }
             }
             tokio::select! {
-                () = cancel.cancelled() => return,
+                () = cancel.cancelled() => return Stopped::Cancelled,
                 () = tokio::time::sleep(wait) => {}
             }
             backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -108,10 +174,50 @@ impl Agent {
     }
 
     /// One session: dial, handshake, serve until the connection ends
-    /// (`Err(Closed)` or a transport error) or `cancel` fires (`Ok`).
+    /// (`Err(Closed)` or a transport error), the hub revokes the agent
+    /// (`Err(Revoked)`), or `cancel` fires (`Ok`).
     pub async fn connect_once(&self, cancel: &CancellationToken) -> Result<(), AgentError> {
+        match self.connection(cancel).await? {
+            Ended::Cancelled => Ok(()),
+            Ended::Event(Event::Revoked) => Err(AgentError::Revoked),
+            // A session service never emits enrollment results.
+            Ended::Event(Event::EnrollResult { .. }) => Err(AgentError::Closed),
+        }
+    }
+
+    /// One enrollment attempt (no retries: the token is single use). On
+    /// success the agent is recorded as **pending** and waits for an admin
+    /// to approve it after comparing fingerprints.
+    pub async fn enroll(&self, cancel: &CancellationToken) -> Result<(), AgentError> {
+        if self.enroll.is_none() {
+            return Err(AgentError::Refused("not configured to enroll".into()));
+        }
+        let ended = tokio::time::timeout(ENROLL_TIMEOUT, self.connection(cancel))
+            .await
+            .map_err(|_| AgentError::Timeout("enrollment"))??;
+        match ended {
+            Ended::Cancelled => Err(AgentError::Cancelled),
+            Ended::Event(Event::EnrollResult {
+                accepted: true,
+                agent_id,
+                ..
+            }) if agent_id == self.id => Ok(()),
+            Ended::Event(Event::EnrollResult {
+                accepted: true,
+                agent_id,
+                ..
+            }) => Err(AgentError::WrongId {
+                got: agent_id,
+                want: self.id.clone(),
+            }),
+            Ended::Event(Event::EnrollResult { reason, .. }) => Err(AgentError::Refused(reason)),
+            Ended::Event(Event::Revoked) => Err(AgentError::Closed),
+        }
+    }
+
+    async fn connection(&self, cancel: &CancellationToken) -> Result<Ended, AgentError> {
         let tcp = tokio::select! {
-            () = cancel.cancelled() => return Ok(()),
+            () = cancel.cancelled() => return Ok(Ended::Cancelled),
             r = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(&self.hub_address)) => {
                 r.map_err(|_| AgentError::Timeout("connect"))??
             }
@@ -126,12 +232,22 @@ impl Agent {
         )
         .await
         .map_err(|_| AgentError::Timeout("tls handshake"))??;
-        if stream.get_ref().1.alpn_protocol() != Some(ALPN) {
+        let want = if self.enroll.is_some() {
+            ENROLL_ALPN
+        } else {
+            ALPN
+        };
+        if stream.get_ref().1.alpn_protocol() != Some(want) {
             return Err(AgentError::Alpn);
         }
-        tracing::info!(hub = %self.hub_address, "connected to control plane");
+        tracing::info!(hub = %self.hub_address, enrolling = self.enroll.is_some(), "connected to control plane");
 
-        let svc = AgentServer::new(AgentService::new(self.id.clone(), self.version.clone()))
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut svc = AgentService::new(self.id.clone(), self.version.clone()).with_events(tx);
+        if let Some(token) = &self.enroll {
+            svc = svc.enrolling(token.clone());
+        }
+        let svc = AgentServer::new(svc)
             .max_decoding_message_size(MAX_MSG_BYTES)
             .max_encoding_message_size(MAX_MSG_BYTES);
         let mut http2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
@@ -142,15 +258,20 @@ impl Agent {
             .keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT);
         let conn = http2.serve_connection(TokioIo::new(stream), TowerToHyperService::new(svc));
+        tokio::pin!(conn);
 
-        tokio::select! {
+        let ev = tokio::select! {
             // Dropping `conn` closes the socket.
-            () = cancel.cancelled() => Ok(()),
-            r = conn => {
+            () = cancel.cancelled() => return Ok(Ended::Cancelled),
+            r = &mut conn => {
                 r?;
-                Err(AgentError::Closed)
+                return Err(AgentError::Closed);
             }
-        }
+            Some(ev) = rx.recv() => ev,
+        };
+        // Let the answer reach the hub; it closes the connection next.
+        let _ = tokio::time::timeout(FINAL_GRACE, &mut conn).await;
+        Ok(Ended::Event(ev))
     }
 }
 
@@ -196,8 +317,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             c2.cancel();
         });
-        tokio::time::timeout(Duration::from_secs(5), a.run(cancel))
+        let stopped = tokio::time::timeout(Duration::from_secs(5), a.run(cancel))
             .await
             .expect("run did not stop");
+        assert_eq!(stopped, Stopped::Cancelled);
+        assert!(matches!(
+            a.enroll(&CancellationToken::new()).await,
+            Err(AgentError::Refused(_))
+        ));
     }
 }

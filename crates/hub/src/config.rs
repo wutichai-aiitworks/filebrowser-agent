@@ -5,8 +5,7 @@
 //! key    = "/var/lib/fbhub/hub.key"
 //! listen = "10.8.0.1:8443"          # the WireGuard/VPN address, never 0.0.0.0
 //! allow  = ["10.8.0.0/24"]          # agent source prefixes; no /0
-//! agents = ["sha256:…"]             # enrolled agent pins (P1 replaces this
-//!                                   # with the enrollment store)
+//! state  = "/var/lib/fbhub/state.json"  # enrollment registry (fbhub-owned, 0600)
 //! # max_handshakes = 32
 //! # heartbeat_secs = 15
 //!
@@ -20,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fbagent_core::file::{self, FileError};
-use fbagent_core::identity::{IdentityError, Pin};
 use ipnet::IpNet;
 use serde::Deserialize;
 
@@ -40,10 +38,6 @@ pub enum ConfigError {
     AllowAll(String),
     #[error("allow must list at least one prefix")]
     NoAllow,
-    #[error("agents: {0}")]
-    Pin(#[from] IdentityError),
-    #[error("agents: {0} is listed twice")]
-    Duplicate(String),
     #[error("{0} must be between {1} and {2}")]
     Range(&'static str, u64, u64),
     #[error("control.allow_uids must list at least one uid")]
@@ -56,8 +50,7 @@ struct Raw {
     key: PathBuf,
     listen: String,
     allow: Vec<String>,
-    #[serde(default)]
-    agents: Vec<String>,
+    state: PathBuf,
     max_handshakes: Option<u64>,
     heartbeat_secs: Option<u64>,
     control: RawControl,
@@ -76,7 +69,8 @@ pub struct Config {
     pub key: PathBuf,
     pub listen: SocketAddr,
     pub allow: Vec<IpNet>,
-    pub agents: Vec<Pin>,
+    /// The enrollment registry file.
+    pub state: PathBuf,
     pub max_handshakes: usize,
     pub heartbeat: Duration,
     pub control: ControlConfig,
@@ -125,15 +119,6 @@ impl Config {
             allow.push(n);
         }
 
-        let mut agents: Vec<Pin> = Vec::with_capacity(raw.agents.len());
-        for s in &raw.agents {
-            let p = Pin::parse(s)?;
-            if agents.contains(&p) {
-                return Err(ConfigError::Duplicate(s.clone()));
-            }
-            agents.push(p);
-        }
-
         if raw.control.allow_uids.is_empty() {
             return Err(ConfigError::NoUids);
         }
@@ -143,7 +128,7 @@ impl Config {
             key: raw.key,
             listen,
             allow,
-            agents,
+            state: raw.state,
             max_handshakes: usize::try_from(max_handshakes).unwrap_or(32),
             heartbeat: Duration::from_secs(heartbeat),
             control: ControlConfig {
@@ -157,22 +142,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fbagent_core::identity::NodeKey;
 
-    fn doc(pin: &str) -> String {
-        format!(
-            "key = \"/k\"\nlisten = \"10.8.0.1:8443\"\nallow = [\"10.8.0.0/24\"]\nagents = [\"{pin}\"]\n\
-             [control]\nsocket = \"/run/fbhub/control.sock\"\nallow_uids = [998]\n"
-        )
-    }
+    const GOOD: &str = "key = \"/k\"\nlisten = \"10.8.0.1:8443\"\nallow = [\"10.8.0.0/24\"]\n\
+                        state = \"/var/lib/fbhub/state.json\"\n\
+                        [control]\nsocket = \"/run/fbhub/control.sock\"\nallow_uids = [998]\n";
 
     #[test]
     fn parses_valid() {
-        let pin = NodeKey::generate().unwrap().pin();
-        let c = Config::parse(&doc(&pin.to_string())).unwrap();
+        let c = Config::parse(GOOD).unwrap();
         assert_eq!(c.listen, "10.8.0.1:8443".parse().unwrap());
         assert_eq!(c.allow, vec!["10.8.0.0/24".parse::<IpNet>().unwrap()]);
-        assert_eq!(c.agents, vec![pin]);
+        assert_eq!(c.state, PathBuf::from("/var/lib/fbhub/state.json"));
         assert_eq!(c.max_handshakes, 32);
         assert_eq!(c.heartbeat, Duration::from_secs(15));
         assert_eq!(c.control.allow_uids, vec![998]);
@@ -180,11 +160,15 @@ mod tests {
 
     #[test]
     fn rejects_invalid() {
-        let pin = NodeKey::generate().unwrap().pin().to_string();
-        let good = doc(&pin);
+        let good = GOOD.to_string();
         for (name, text) in [
             ("unknown key", format!("debug = true\n{good}")),
             ("typo", good.replace("allow_uids", "allow_uid")),
+            ("P0 agents list", format!("agents = []\n{good}")),
+            (
+                "no state",
+                good.replace("state = \"/var/lib/fbhub/state.json\"\n", ""),
+            ),
             (
                 "listen any v4",
                 good.replace("10.8.0.1:8443", "0.0.0.0:8443"),
@@ -196,11 +180,6 @@ mod tests {
             ("allow all v6", good.replace("10.8.0.0/24", "::/0")),
             ("allow garbage", good.replace("10.8.0.0/24", "vpn")),
             ("allow empty", good.replace("[\"10.8.0.0/24\"]", "[]")),
-            ("bad pin", doc("sha256:nope")),
-            (
-                "duplicate pin",
-                good.replace(&format!("\"{pin}\"]"), &format!("\"{pin}\", \"{pin}\"]")),
-            ),
             ("no uids", good.replace("[998]", "[]")),
             ("heartbeat 0", format!("heartbeat_secs = 0\n{good}")),
             ("heartbeat 61", format!("heartbeat_secs = 61\n{good}")),
@@ -209,11 +188,5 @@ mod tests {
         ] {
             assert!(Config::parse(&text).is_err(), "{name} accepted");
         }
-    }
-
-    #[test]
-    fn agents_may_be_empty() {
-        let text = doc("x").replace("agents = [\"x\"]\n", "");
-        assert!(Config::parse(&text).unwrap().agents.is_empty());
     }
 }

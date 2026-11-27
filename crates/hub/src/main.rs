@@ -4,22 +4,33 @@
 //! fbhub keygen      [--key /var/lib/fbhub/hub.key]
 //! fbhub fingerprint [--key /var/lib/fbhub/hub.key]
 //! fbhub run         [--config /etc/fbhub/hub.toml]
-//! fbhub status      [--socket /run/fbhub/control.sock]
-//! fbhub agents      [--socket /run/fbhub/control.sock]
-//! fbhub disconnect  AGENT_ID [--socket /run/fbhub/control.sock]
+//!
+//! # control API clients (all take [--socket /run/fbhub/control.sock])
+//! fbhub status
+//! fbhub agents                          live sessions
+//! fbhub disconnect   AGENT_ID
+//! fbhub token        NAME [--host EXPECTED_HOSTNAME] [--ttl SECS]
+//! fbhub cancel-token TOKEN_ID
+//! fbhub enrollments                     every agent (any state) + outstanding tokens
+//! fbhub approve      AGENT_ID FINGERPRINT
+//! fbhub revoke       AGENT_ID
 //! fbhub version
 //! ```
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use fbagent_core::identity::{NodeKey, Pin};
-use fbagent_core::tls::Authorizer;
 use fbhub::config::Config;
 use fbhub::hub::{Hub, HubConfig};
-use fbhub::pb::hub::{DisconnectRequest, ListAgentsRequest, StatusRequest};
+use fbhub::pb::hub::{
+    AgentState, ApproveRequest, CancelTokenRequest, DisconnectRequest, Enrollment,
+    IssueTokenRequest, ListAgentsRequest, ListEnrollmentsRequest, RevokeRequest, StatusRequest,
+};
+use fbhub::registry::Registry;
 use fbhub::{VERSION, control};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -27,8 +38,9 @@ use tokio_util::sync::CancellationToken;
 const DEFAULT_KEY: &str = "/var/lib/fbhub/hub.key";
 const DEFAULT_CONFIG: &str = "/etc/fbhub/hub.toml";
 const DEFAULT_SOCKET: &str = "/run/fbhub/control.sock";
-const USAGE: &str = "usage: fbhub <keygen|fingerprint|run|status|agents|disconnect ID|version> \
-                     [--key PATH | --config PATH | --socket PATH]";
+const USAGE: &str = "usage: fbhub <keygen|fingerprint|run|status|agents|disconnect ID|\
+                     token NAME|cancel-token ID|enrollments|approve ID FINGERPRINT|revoke ID|version> \
+                     [--key PATH | --config PATH | --socket PATH | --host NAME | --ttl SECS]";
 
 type Res = Result<(), Box<dyn std::error::Error>>;
 
@@ -43,40 +55,117 @@ fn main() -> ExitCode {
     }
 }
 
-fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
-    let (cmd, rest) = args.split_first().ok_or(USAGE)?;
-    match cmd.as_str() {
-        "keygen" => {
-            let path = flag(rest, "--key", DEFAULT_KEY)?;
-            let key = NodeKey::generate()?;
-            key.write_file(&path)?;
-            print_identity(out, &key.pin())
+/// `n` positionals, then `--flag value` pairs drawn from `allowed`, each
+/// at most once.
+struct Args {
+    pos: Vec<String>,
+    flags: HashMap<String, String>,
+}
+
+impl Args {
+    fn parse(rest: &[String], n: usize, allowed: &[&str]) -> Result<Self, String> {
+        let bad = || format!("bad arguments\n{USAGE}");
+        if rest.len() < n {
+            return Err(bad());
         }
-        "fingerprint" => {
-            let key = NodeKey::load_file(&flag(rest, "--key", DEFAULT_KEY)?)?;
-            print_identity(out, &key.pin())
+        let (pos, mut tail) = rest.split_at(n);
+        let mut flags = HashMap::new();
+        while let [name, value, more @ ..] = tail {
+            if !allowed.contains(&name.as_str())
+                || flags.insert(name.clone(), value.clone()).is_some()
+            {
+                return Err(bad());
+            }
+            tail = more;
         }
-        "run" => run(&flag(rest, "--config", DEFAULT_CONFIG)?),
-        "status" | "agents" => client(cmd, &flag(rest, "--socket", DEFAULT_SOCKET)?, None, out),
-        "disconnect" => {
-            let (id, rest) = rest.split_first().ok_or(USAGE)?;
-            client(cmd, &flag(rest, "--socket", DEFAULT_SOCKET)?, Some(id), out)
+        if !tail.is_empty() {
+            return Err(bad());
         }
-        "version" => {
-            writeln!(out, "{VERSION}")?;
-            Ok(())
-        }
-        _ => Err(format!("unknown command {cmd:?}\n{USAGE}").into()),
+        Ok(Self {
+            pos: pos.to_vec(),
+            flags,
+        })
+    }
+
+    fn path(&self, name: &str, default: &str) -> PathBuf {
+        PathBuf::from(self.flags.get(name).map_or(default, String::as_str))
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.path("--socket", DEFAULT_SOCKET)
     }
 }
 
-/// Accepts either no arguments (default) or exactly `<name> <value>`.
-fn flag(rest: &[String], name: &str, default: &str) -> Result<PathBuf, String> {
-    match rest {
-        [] => Ok(PathBuf::from(default)),
-        [n, v] if n == name => Ok(PathBuf::from(v)),
-        _ => Err(format!("expected optional {name} PATH\n{USAGE}")),
-    }
+/// A control-API command and its arguments.
+enum Ctl {
+    Status,
+    Agents,
+    Disconnect(String),
+    Token {
+        name: String,
+        host: String,
+        ttl: u32,
+    },
+    CancelToken(String),
+    Enrollments,
+    Approve(String, String),
+    Revoke(String),
+}
+
+fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
+    let (cmd, rest) = args.split_first().ok_or(USAGE)?;
+    let sock = &["--socket"];
+    let (ctl, a) = match cmd.as_str() {
+        "keygen" => {
+            let path = Args::parse(rest, 0, &["--key"])?.path("--key", DEFAULT_KEY);
+            let key = NodeKey::generate()?;
+            key.write_file(&path)?;
+            return print_identity(out, &key.pin());
+        }
+        "fingerprint" => {
+            let path = Args::parse(rest, 0, &["--key"])?.path("--key", DEFAULT_KEY);
+            return print_identity(out, &NodeKey::load_file(&path)?.pin());
+        }
+        "run" => return run(&Args::parse(rest, 0, &["--config"])?.path("--config", DEFAULT_CONFIG)),
+        "version" => {
+            writeln!(out, "{VERSION}")?;
+            return Ok(());
+        }
+        "status" => (Ctl::Status, Args::parse(rest, 0, sock)?),
+        "agents" => (Ctl::Agents, Args::parse(rest, 0, sock)?),
+        "enrollments" => (Ctl::Enrollments, Args::parse(rest, 0, sock)?),
+        "disconnect" | "cancel-token" | "revoke" => {
+            let a = Args::parse(rest, 1, sock)?;
+            let id = a.pos[0].clone();
+            let c = match cmd.as_str() {
+                "disconnect" => Ctl::Disconnect(id),
+                "revoke" => Ctl::Revoke(id),
+                _ => Ctl::CancelToken(id),
+            };
+            (c, a)
+        }
+        "approve" => {
+            let a = Args::parse(rest, 2, sock)?;
+            (Ctl::Approve(a.pos[0].clone(), a.pos[1].clone()), a)
+        }
+        "token" => {
+            let a = Args::parse(rest, 1, &["--socket", "--host", "--ttl"])?;
+            let ttl = match a.flags.get("--ttl") {
+                None => 0,
+                Some(s) => s
+                    .parse()
+                    .map_err(|_| format!("--ttl {s:?} is not a number"))?,
+            };
+            let c = Ctl::Token {
+                name: a.pos[0].clone(),
+                host: a.flags.get("--host").cloned().unwrap_or_default(),
+                ttl,
+            };
+            (c, a)
+        }
+        _ => return Err(format!("unknown command {cmd:?}\n{USAGE}").into()),
+    };
+    client(ctl, &a.socket(), out)
 }
 
 fn print_identity(out: &mut dyn Write, pin: &Pin) -> Res {
@@ -90,63 +179,165 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-fn client(cmd: &str, socket: &Path, id: Option<&String>, out: &mut dyn Write) -> Res {
+fn state_name(s: i32) -> &'static str {
+    match AgentState::try_from(s) {
+        Ok(AgentState::Pending) => "pending",
+        Ok(AgentState::Active) => "active",
+        Ok(AgentState::Revoked) => "revoked",
+        _ => "unknown",
+    }
+}
+
+fn print_enrollment(out: &mut dyn Write, a: &Enrollment) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{}  {:<8} {:<20} {}  host={} from={}{}",
+        a.agent_id,
+        state_name(a.state),
+        a.name,
+        a.pin,
+        a.reported_host,
+        a.enrolled_from,
+        if a.connected { "  [connected]" } else { "" }
+    )
+}
+
+type Client = fbhub::pb::hub::hub_client::HubClient<fbhub::h2::H2Channel>;
+
+fn client(ctl: Ctl, socket: &Path, out: &mut dyn Write) -> Res {
     runtime()?.block_on(async {
         let mut c = control::connect(socket).await?;
-        match (cmd, id) {
-            ("status", _) => {
-                let s = c.status(StatusRequest {}).await?.into_inner();
+        match ctl {
+            Ctl::Status | Ctl::Agents | Ctl::Disconnect(_) => sessions(&mut c, ctl, out).await,
+            _ => enrollment(&mut c, ctl, out).await,
+        }
+    })
+}
+
+/// Live-session commands.
+async fn sessions(c: &mut Client, ctl: Ctl, out: &mut dyn Write) -> Res {
+    match ctl {
+        Ctl::Status => {
+            let s = c.status(StatusRequest {}).await?.into_inner();
+            writeln!(
+                out,
+                "hub pin:  {}\nversion:  {}\nsessions: {}",
+                s.hub_pin, s.version, s.sessions
+            )?;
+        }
+        Ctl::Agents => {
+            let list = c.list_agents(ListAgentsRequest {}).await?.into_inner();
+            for a in list.agents {
                 writeln!(
                     out,
-                    "hub pin:  {}\nversion:  {}\nsessions: {}",
-                    s.hub_pin, s.version, s.sessions
+                    "{}  {}  {}  {}/{}  {}",
+                    a.agent_id, a.remote_addr, a.hostname, a.os, a.arch, a.agent_version
                 )?;
-            }
-            ("disconnect", Some(id)) => {
-                let r = c
-                    .disconnect(DisconnectRequest {
-                        agent_id: id.clone(),
-                    })
-                    .await?
-                    .into_inner();
-                writeln!(
-                    out,
-                    "{id}: {}",
-                    if r.was_connected {
-                        "disconnected"
-                    } else {
-                        "not connected"
-                    }
-                )?;
-            }
-            _ => {
-                let list = c.list_agents(ListAgentsRequest {}).await?.into_inner();
-                for a in list.agents {
-                    writeln!(
-                        out,
-                        "{}  {}  {}  {}/{}  {}",
-                        a.agent_id, a.remote_addr, a.hostname, a.os, a.arch, a.agent_version
-                    )?;
-                }
             }
         }
-        Ok(())
-    })
+        Ctl::Disconnect(agent_id) => {
+            let r = c
+                .disconnect(DisconnectRequest {
+                    agent_id: agent_id.clone(),
+                })
+                .await?
+                .into_inner();
+            let what = if r.was_connected {
+                "disconnected"
+            } else {
+                "not connected"
+            };
+            writeln!(out, "{agent_id}: {what}")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Enrollment commands.
+async fn enrollment(c: &mut Client, ctl: Ctl, out: &mut dyn Write) -> Res {
+    match ctl {
+        Ctl::Token { name, host, ttl } => {
+            let r = c
+                .issue_token(IssueTokenRequest {
+                    name,
+                    expected_host: host,
+                    ttl_secs: ttl,
+                })
+                .await?
+                .into_inner();
+            writeln!(
+                out,
+                "token id:   {}\nexpires:    {} (unix ms)\nenrollment: {}\n\n\
+                 Shown once. On the target, as root:\n  filebrowser-agent enroll '{}'",
+                r.token_id, r.expires_unix_ms, r.enrollment, r.enrollment
+            )?;
+        }
+        Ctl::CancelToken(token_id) => {
+            let r = c
+                .cancel_token(CancelTokenRequest {
+                    token_id: token_id.clone(),
+                })
+                .await?
+                .into_inner();
+            let what = if r.was_outstanding {
+                "cancelled"
+            } else {
+                "not outstanding"
+            };
+            writeln!(out, "{token_id}: {what}")?;
+        }
+        Ctl::Enrollments => {
+            let r = c
+                .list_enrollments(ListEnrollmentsRequest {})
+                .await?
+                .into_inner();
+            for a in &r.agents {
+                print_enrollment(out, a)?;
+            }
+            for t in &r.tokens {
+                writeln!(
+                    out,
+                    "token {}  {:<20} host={} expires={}",
+                    t.token_id, t.name, t.expected_host, t.expires_unix_ms
+                )?;
+            }
+        }
+        Ctl::Approve(agent_id, pin) => {
+            let r = c
+                .approve(ApproveRequest { agent_id, pin })
+                .await?
+                .into_inner();
+            if let Some(a) = r.agent {
+                print_enrollment(out, &a)?;
+            }
+        }
+        Ctl::Revoke(agent_id) => {
+            let r = c.revoke(RevokeRequest { agent_id }).await?.into_inner();
+            if let Some(a) = r.agent {
+                print_enrollment(out, &a)?;
+            }
+            if r.was_connected {
+                writeln!(out, "live session told Revoked and closed")?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn run(config: &Path) -> Res {
     let cfg = Config::load(config)?;
     let key = NodeKey::load_file(&cfg.key)?;
+    let registry = Arc::new(Registry::open(&cfg.state)?);
     tracing_subscriber::fmt()
         .json()
         .with_writer(std::io::stderr)
         .with_current_span(false)
         .init();
-    let enrolled = cfg.agents.clone();
-    let authorize: Authorizer = Arc::new(move |p: &Pin| enrolled.iter().any(|q| q.ct_eq(p)));
     let hub = Hub::new(HubConfig {
         key,
-        authorize,
+        registry: registry.clone(),
         allow: cfg.allow,
         max_handshakes: cfg.max_handshakes,
         heartbeat: Some(cfg.heartbeat),
@@ -158,8 +349,8 @@ fn run(config: &Path) -> Res {
         let ctl = control::bind(cfg.control)?;
         let ln = TcpListener::bind(cfg.listen).await?;
         tracing::info!(
-            pin = %hub.pin(), listen = %ln.local_addr()?, enrolled = cfg.agents.len(),
-            version = VERSION, "starting"
+            pin = %hub.pin(), listen = %ln.local_addr()?, agents = registry.agents().len(),
+            state = %cfg.state.display(), version = VERSION, "starting"
         );
         let cancel = CancellationToken::new();
         let control = tokio::spawn(ctl.serve(hub.clone(), cancel.clone()));
@@ -216,6 +407,15 @@ mod tests {
     }
 
     #[test]
+    fn state_names() {
+        assert_eq!(state_name(AgentState::Pending.into()), "pending");
+        assert_eq!(state_name(AgentState::Active.into()), "active");
+        assert_eq!(state_name(AgentState::Revoked.into()), "revoked");
+        assert_eq!(state_name(0), "unknown");
+        assert_eq!(state_name(99), "unknown");
+    }
+
+    #[test]
     fn rejects_bad_invocations() {
         let mut out = Vec::new();
         dispatch(&s(&["version"]), &mut out).unwrap();
@@ -229,6 +429,14 @@ mod tests {
             vec!["disconnect"],
             vec!["agents", "--socket", "/nonexistent/control.sock"],
             vec!["status", "--config", "x"],
+            vec!["token"],
+            vec!["token", "a", "--ttl", "soon"],
+            vec!["token", "a", "--host", "x", "--host", "y"],
+            vec!["approve", "id"],
+            vec!["revoke"],
+            vec!["cancel-token"],
+            vec!["enrollments", "extra"],
+            vec!["enrollments", "--socket", "/nonexistent/control.sock"],
         ] {
             assert!(dispatch(&s(&args), &mut Vec::new()).is_err(), "{args:?}");
         }

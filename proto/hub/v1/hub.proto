@@ -17,9 +17,33 @@ service Hub {
   // ListAgents returns every live, authenticated agent session.
   rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse);
 
-  // Disconnect closes an agent's session (for example after revocation).
-  // A still-enrolled agent reconnects after its backoff.
+  // Disconnect closes an agent's session. A still-active agent reconnects
+  // after its backoff.
   rpc Disconnect(DisconnectRequest) returns (DisconnectResponse);
+
+  // IssueToken creates a one-time enrollment string. It is returned once
+  // and never stored: the hub keeps only the secret's SHA-256. While any
+  // token is outstanding, unknown keys may complete the TLS handshake (and
+  // nothing more than enroll); with none outstanding they are refused in
+  // the handshake.
+  rpc IssueToken(IssueTokenRequest) returns (IssueTokenResponse);
+
+  // CancelToken burns an outstanding token before it is used.
+  rpc CancelToken(CancelTokenRequest) returns (CancelTokenResponse);
+
+  // ListEnrollments returns every enrolled agent (any state) and the
+  // outstanding tokens (never their secrets).
+  rpc ListEnrollments(ListEnrollmentsRequest) returns (ListEnrollmentsResponse);
+
+  // Approve activates a pending agent. The caller must repeat the agent's
+  // fingerprint (as printed on the target by `filebrowser-agent enroll`), so
+  // the out-of-band comparison can't be skipped.
+  rpc Approve(ApproveRequest) returns (ApproveResponse);
+
+  // Revoke ends an agent for good: its key is refused from now on, a live
+  // session is told Revoked and closed. Re-adding the host needs a new key
+  // and a new token.
+  rpc Revoke(RevokeRequest) returns (RevokeResponse);
 }
 
 message StatusRequest {}
@@ -57,4 +81,87 @@ message DisconnectRequest {
 
 message DisconnectResponse {
   bool was_connected = 1;
+}
+
+message IssueTokenRequest {
+  // Admin-chosen agent name: 1-64 of [A-Za-z0-9._-], unique among agents
+  // that are not revoked and outstanding tokens.
+  string name = 1;
+  // Optional. If set, the agent's reported hostname must match it (case
+  // insensitive). A safety check against enrolling the wrong host, not an
+  // authentication factor.
+  string expected_host = 2;
+  // 0 means the default, 900 (15 minutes); otherwise 1-900.
+  uint32 ttl_secs = 3;
+}
+
+message IssueTokenResponse {
+  string token_id = 1;
+  // fbe1.<token id>.<secret>.<hub pin>@<hub address>; shown once.
+  string enrollment = 2;
+  int64 expires_unix_ms = 3;
+}
+
+message CancelTokenRequest {
+  string token_id = 1;
+}
+
+message CancelTokenResponse {
+  bool was_outstanding = 1;
+}
+
+enum AgentState {
+  AGENT_STATE_UNSPECIFIED = 0;
+  AGENT_STATE_PENDING = 1;
+  AGENT_STATE_ACTIVE = 2;
+  AGENT_STATE_REVOKED = 3;
+}
+
+message Enrollment {
+  string agent_id = 1;
+  string pin = 2;
+  string name = 3;
+  AgentState state = 4;
+  string expected_host = 5;
+  // Self-reported at enrollment: display only.
+  string reported_host = 6;
+  string enrolled_from = 7;
+  int64 created_unix_ms = 8;
+  int64 approved_unix_ms = 9;
+  int64 revoked_unix_ms = 10;
+  bool connected = 11;
+}
+
+message TokenInfo {
+  string token_id = 1;
+  string name = 2;
+  string expected_host = 3;
+  int64 issued_unix_ms = 4;
+  int64 expires_unix_ms = 5;
+}
+
+message ListEnrollmentsRequest {}
+
+message ListEnrollmentsResponse {
+  repeated Enrollment agents = 1;
+  repeated TokenInfo tokens = 2;
+}
+
+message ApproveRequest {
+  string agent_id = 1;
+  // The fingerprint (sha256:...) the admin compared on the target.
+  string pin = 2;
+}
+
+message ApproveResponse {
+  Enrollment agent = 1;
+}
+
+message RevokeRequest {
+  string agent_id = 1;
+}
+
+message RevokeResponse {
+  Enrollment agent = 1;
+  bool was_connected = 2;
 }

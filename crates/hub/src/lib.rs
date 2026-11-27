@@ -14,6 +14,7 @@ pub mod config;
 pub mod control;
 pub mod h2;
 pub mod hub;
+pub mod registry;
 
 pub use fbagent_core::{identity, limits, tls};
 

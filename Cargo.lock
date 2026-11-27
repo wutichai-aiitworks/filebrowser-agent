@@ -284,12 +284,15 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
 name = "fbhub"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "data-encoding",
  "fbagent-core",
  "filebrowser-agent",
  "hyper",
@@ -299,6 +302,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
@@ -311,6 +315,7 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,0 +1,38 @@
+# /etc/systemd/system/filebrowser-agent.service
+# Enroll first (as root): filebrowser-agent enroll 'fbe1.…'
+#   then: chown fbagent: /var/lib/filebrowser-agent/agent.key
+[Unit]
+Description=filebrowser-agent (outbound to fbhub over WireGuard)
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+User=fbagent
+Group=fbagent
+ExecStart=/usr/local/bin/filebrowser-agent run --config /etc/filebrowser-agent/agent.toml
+Restart=on-failure
+RestartSec=5
+# Exit 3 = revoked by the hub (the key is already deleted): stay stopped.
+RestartPreventExitStatus=3
+
+StateDirectory=filebrowser-agent
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+# P2 adds ReadOnlyPaths= / ReadWritePaths= for the exported roots.
+
+[Install]
+WantedBy=multi-user.target

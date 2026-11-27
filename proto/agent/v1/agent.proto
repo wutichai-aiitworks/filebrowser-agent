@@ -18,6 +18,20 @@ service Agent {
   // Heartbeat streams one event per interval until the CP cancels. Missing
   // events let the CP mark the agent down without polling.
   rpc Heartbeat(HeartbeatRequest) returns (stream HeartbeatEvent);
+
+  // Enroll asks an agent on an `fbagent-enroll/1` connection for its
+  // one-time token. The hub checks it, burns it and records the agent as
+  // pending. Agents not enrolling answer FAILED_PRECONDITION. The agent
+  // answers at most once per connection.
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+
+  // EnrollResult tells the enrolling agent the outcome, then the hub
+  // closes the connection.
+  rpc EnrollResult(EnrollResultRequest) returns (EnrollResultResponse);
+
+  // Revoke tells an active agent it was revoked. The agent deletes its key
+  // and stops reconnecting. Only the pinned hub can send it.
+  rpc Revoke(RevokeRequest) returns (RevokeResponse);
 }
 
 message HelloRequest {
@@ -46,3 +60,26 @@ message HeartbeatEvent {
   int64 time_unix_ms = 2;
   uint32 tasks = 3; // live tokio tasks in the agent
 }
+
+message EnrollRequest {}
+
+message EnrollResponse {
+  string token_id = 1;
+  // 32 bytes. Sent only to the pinned hub, which compares its SHA-256 in
+  // constant time and burns the token whether or not it matches.
+  bytes secret = 2;
+}
+
+message EnrollResultRequest {
+  bool accepted = 1;
+  // The ID the hub recorded (derived from the TLS key); the agent checks it.
+  string agent_id = 2;
+  // Why it was refused; empty when accepted.
+  string reason = 3;
+}
+
+message EnrollResultResponse {}
+
+message RevokeRequest {}
+
+message RevokeResponse {}

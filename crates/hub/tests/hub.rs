@@ -4,6 +4,8 @@
 // Test-only crate: helpers may unwrap; failures should panic loudly.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,7 +52,7 @@ async fn start_hub(
     let enrolled = agents.to_vec();
     let hub = Hub::new(HubConfig {
         key: key(),
-        authorize: Arc::new(move |p: &Pin| enrolled.iter().any(|q| q.ct_eq(p))),
+        registry: common::registry(&enrolled),
         allow,
         max_handshakes: 0,
         heartbeat,
@@ -60,6 +62,7 @@ async fn start_hub(
     let addr = ln.local_addr().unwrap().to_string();
     let h = hub.clone();
     tokio::spawn(async move { h.serve(ln).await });
+    wait_for("serving", || hub.advertised().is_some()).await;
     (hub, addr)
 }
 
@@ -177,7 +180,7 @@ async fn source_not_allowed_is_closed_before_tls() {
 
 fn good_client(k: &NodeKey, hub: &Hub) -> ClientConfig {
     let (cert, der) = k.tls_identity().unwrap();
-    tls::client_config(cert, der, hub.pin().clone()).unwrap()
+    tls::client_config(cert, der, hub.pin().clone(), ALPN).unwrap()
 }
 
 fn builder(hub: &Hub) -> rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert> {
@@ -321,6 +324,8 @@ enum Beat {
 struct Liar {
     hello: apb::HelloResponse,
     beat: Beat,
+    /// What it presents when asked to enroll.
+    token: Option<apb::EnrollResponse>,
 }
 
 #[tonic::async_trait]
@@ -343,11 +348,39 @@ impl apb::agent_server::Agent for Liar {
             Beat::Silent => Ok(Response::new(tokio_stream::pending())),
         }
     }
+
+    async fn enroll(
+        &self,
+        _: Request<apb::EnrollRequest>,
+    ) -> Result<Response<apb::EnrollResponse>, Status> {
+        self.token
+            .clone()
+            .map(Response::new)
+            .ok_or_else(|| Status::unimplemented("no"))
+    }
+
+    async fn enroll_result(
+        &self,
+        _: Request<apb::EnrollResultRequest>,
+    ) -> Result<Response<apb::EnrollResultResponse>, Status> {
+        Ok(Response::new(apb::EnrollResultResponse {}))
+    }
+
+    async fn revoke(
+        &self,
+        _: Request<apb::RevokeRequest>,
+    ) -> Result<Response<apb::RevokeResponse>, Status> {
+        Err(Status::unimplemented("no"))
+    }
 }
 
 /// Serves `liar` as an enrolled agent; resolves when the hub drops it.
 async fn serve_liar(addr: &str, hub: &Hub, ak: &NodeKey, liar: Liar) -> JoinHandle<()> {
-    let tls = dial(addr, good_client(ak, hub)).await.unwrap();
+    serve_liar_with(addr, good_client(ak, hub), liar).await
+}
+
+async fn serve_liar_with(addr: &str, cfg: ClientConfig, liar: Liar) -> JoinHandle<()> {
+    let tls = dial(addr, cfg).await.unwrap();
     tokio::spawn(async move {
         let svc = TowerToHyperService::new(apb::agent_server::AgentServer::new(liar));
         let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -388,6 +421,7 @@ async fn hub_verifies_hello() {
         let liar = Liar {
             hello,
             beat: Beat::Silent,
+            token: None,
         };
         tokio::time::timeout(WAIT, serve_liar(&addr, &hub, &ak, liar).await)
             .await
@@ -405,6 +439,7 @@ async fn heartbeat_refused_or_silent_closes_session() {
         let liar = Liar {
             hello: truthful(&ak),
             beat,
+            token: None,
         };
         let served = serve_liar(&addr, &hub, &ak, liar).await;
         if matches!(beat, Beat::Silent) {
@@ -474,4 +509,66 @@ async fn close_ends_sessions_and_serving() {
 
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     assert!(matches!(hub.serve(ln).await, Err(HubError::Closed)));
+}
+
+#[tokio::test]
+async fn hostile_enrollment_attempts() {
+    let (hub, addr) = start_hub(loopback(), &[], None).await;
+    let enroll_client = |k: &NodeKey| {
+        let (cert, der) = k.tls_identity().unwrap();
+        tls::client_config(cert, der, hub.pin().clone(), tls::ENROLL_ALPN).unwrap()
+    };
+    let (token, _) = hub
+        .issue_token("victim", "", Duration::from_secs(60))
+        .unwrap();
+    let presented = apb::EnrollResponse {
+        token_id: token.id.clone(),
+        secret: token.secret().to_vec(),
+    };
+
+    // 1. A spoofed Hello on an enrollment connection is dropped before the
+    //    hub ever asks for the token, so the token survives.
+    let ak = key();
+    let liar = Liar {
+        hello: apb::HelloResponse {
+            agent_id: key().pin().agent_id(),
+            ..truthful(&ak)
+        },
+        beat: Beat::Silent,
+        token: Some(presented.clone()),
+    };
+    tokio::time::timeout(WAIT, serve_liar_with(&addr, enroll_client(&ak), liar).await)
+        .await
+        .expect("spoofed hello not dropped")
+        .unwrap();
+    assert_eq!(
+        hub.registry().tokens().len(),
+        1,
+        "token burned by a spoofed hello"
+    );
+    assert!(hub.registry().agents().is_empty());
+
+    // 2. A wrong secret for a real token ID burns that token and records
+    //    nothing.
+    let mut wrong = presented.clone();
+    wrong.secret[0] ^= 1;
+    let liar = Liar {
+        hello: truthful(&ak),
+        beat: Beat::Silent,
+        token: Some(wrong),
+    };
+    tokio::time::timeout(WAIT, serve_liar_with(&addr, enroll_client(&ak), liar).await)
+        .await
+        .expect("wrong secret not dropped")
+        .unwrap();
+    assert!(
+        hub.registry().tokens().is_empty(),
+        "token survived a wrong secret"
+    );
+    assert!(hub.registry().agents().is_empty());
+    assert!(hub.sessions().is_empty());
+
+    // 3. With no token outstanding, the enrollment window is closed and an
+    //    unknown key is refused in the TLS handshake itself.
+    assert!(!probe(&addr, enroll_client(&key())).await);
 }

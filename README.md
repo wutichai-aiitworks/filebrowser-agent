@@ -12,18 +12,30 @@ Everything in this repo is **Rust**. Design and threat model:
 
 | Crate | Binary | Role |
 |---|---|---|
-| `crates/core` (`fbagent-core`) | — | ed25519 node keys, SPKI pins, agent IDs; TLS 1.3 policy and verifiers for **both** ends; shared limits; hardened config reader |
+| `crates/core` (`fbagent-core`) | — | ed25519 node keys, SPKI pins, agent IDs; the `fbe1` enrollment string; TLS 1.3 policy and verifiers for **both** ends; shared limits; hardened config reader |
 | `crates/agent` (`filebrowser-agent`) | `filebrowser-agent` | Runs on each target server. Dials fbhub and serves `fbagent.v1.Agent`. gRPC **server only** |
-| `crates/hub` (`fbhub`) | `fbhub` | Runs next to filebrowser. Accepts agents and calls them (gRPC **client only** for the agent protocol). Serves filebrowser the local control API `fbhub.v1.Hub` on a Unix socket |
+| `crates/hub` (`fbhub`) | `fbhub` | Runs next to filebrowser. Accepts agents and calls them (gRPC **client only** for the agent protocol). Keeps the enrollment registry. Serves filebrowser the local control API `fbhub.v1.Hub` on a Unix socket |
 
 filebrowser is Go, so it doesn't link Rust code. It talks to fbhub through
 a client generated from [`proto/hub/v1/hub.proto`](proto/hub/v1/hub.proto).
 
-**Status: P0 (protocol skeleton).** It covers identity, mutual pinning, the
-reverse gRPC session, Hello, Heartbeat with liveness enforcement, and the
-control API (`Status`, `ListAgents`, `Disconnect`). Enrollment is P1 (P0
-uses a static pin list in `hub.toml`). File operations are P2 (read-only)
-and P3 (write, with no delete in v1).
+**Status: P1 (enrollment).** P0 delivered identity, mutual pinning, the
+reverse gRPC session, Hello, Heartbeat with liveness enforcement and the
+control API (`Status`, `ListAgents`, `Disconnect`). P1 adds one-time
+enrollment tokens, the pending → approve → revoke lifecycle and the
+persistent registry, which replaces P0's static pin list. File operations
+are P2 (read-only) and P3 (write, with no delete in v1).
+
+### Agent lifecycle
+
+```
+ admin: fbhub token web-1         ──▶ fbe1.<id>.<secret>.<hub pin>@<addr>   (shown once, 15 min, single use)
+ target: filebrowser-agent enroll 'fbe1…'   ──▶ pins hub, presents token ──▶ PENDING (prints fingerprint)
+ admin: fbhub approve ID FINGERPRINT        ──▶ ACTIVE   (fingerprint must match: forces the comparison)
+ target: systemctl enable --now filebrowser-agent     ──▶ session
+ admin: fbhub revoke ID           ──▶ REVOKED: key refused, live session told Revoke,
+                                     agent deletes its key and exits 3 (systemd won't restart it)
+```
 
 ## Security model in one screen
 
@@ -41,13 +53,28 @@ and P3 (write, with no delete in v1).
   presents a real certificate without its private key:
   `agent/tests/tls.rs::rejects_cp_cert_without_its_key` and
   `hub/tests/hub.rs::rejects_agent_cert_without_its_key`. Both tests fail
-  when the check is removed, which was verified by removing it.
+  when the check is removed, which was verified by removing it. The same
+  was done for the token secret comparison and the closed enrollment
+  window.
 - **Reverse gRPC over one connection.** The agent is the HTTP/2 *server*
   and fbhub the *client*, and HTTP/2 lets only clients open streams. The
   agent binary has no gRPC client code, and fbhub has no Agent-facing
   server, so `agent_cannot_call_hub` fails by construction.
 - **Self-reported data is never trusted.** The agent ID comes from the TLS
   key, and `Hello` must match it.
+- **Enrollment is closed by default.** The TLS gate admits an unknown key
+  only while a token is outstanding, and only on ALPN `fbagent-enroll/1`,
+  which never yields a session. Known keys (pending, revoked) never use the
+  window. Tokens hold 256-bit secrets. The hub stores only their SHA-256,
+  burns each token on its first attempt (persisted before any other
+  check), compares in constant time, and caps the TTL at 15 minutes.
+  Enrolling is still a call *from* the hub (`Agent.Enroll`), so the agent
+  still can't call the hub.
+- **A human compares fingerprints.** Approval requires the fingerprint the
+  target printed, so a leaked token alone can't add a rogue agent.
+- **The registry holds no secrets.** `state.json` (owner-only, written
+  atomically) has public pins and token hashes only. A load-time check
+  refuses a hand-edited file whose ID doesn't match its pin.
 - **Liveness.** A session whose heartbeat stream ends or stays silent for
   3 intervals is closed, on top of HTTP/2 keepalive at 15 s / 10 s.
 - **The control socket has three locks:**
@@ -64,26 +91,32 @@ and P3 (write, with no delete in v1).
 
 ```bash
 cargo build
-d=$(mktemp -d) && chmod 700 "$d"
-HP=$(./target/debug/fbhub keygen --key $d/hub.key | awk '{print $3}')
-AP=$(./target/debug/filebrowser-agent keygen --key $d/a.key | awk '/fingerprint/{print $2}')
+d=$(mktemp -d) && chmod 700 "$d" && B=./target/debug
+$B/fbhub keygen --key $d/hub.key
 cat > $d/hub.toml <<EOT
 key = "$d/hub.key"
 listen = "127.0.0.1:8443"
 allow = ["127.0.0.0/8"]
-agents = ["$AP"]
+state = "$d/state.json"
 [control]
 socket = "$d/control.sock"
 allow_uids = [$(id -u)]
 EOT
-printf 'key = "%s"\n[hub]\naddress = "127.0.0.1:8443"\npin = "%s"\n' "$d/a.key" "$HP" > $d/agent.toml
-chmod 600 $d/*.toml
-./target/debug/fbhub run --config $d/hub.toml &
-./target/debug/filebrowser-agent run --config $d/agent.toml &
-./target/debug/fbhub agents --socket $d/control.sock
+chmod 600 $d/hub.toml
+$B/fbhub run --config $d/hub.toml &
+S="--socket $d/control.sock"
+
+T=$($B/fbhub token web-1 $S | awk '/^enrollment:/{print $2}')
+$B/filebrowser-agent enroll "$T" --key $d/a.key --config $d/agent.toml   # prints id + fingerprint
+$B/fbhub enrollments $S                                                    # … pending
+$B/fbhub approve <AGENT_ID> <FINGERPRINT> $S
+$B/filebrowser-agent run --config $d/agent.toml &
+$B/fbhub agents $S
+$B/fbhub revoke <AGENT_ID> $S        # the agent deletes $d/a.key and exits 3
 ```
 
-The examples in `deploy/` document every setting.
+`deploy/` has documented config examples and hardened systemd units for
+both daemons.
 
 ## Checks
 

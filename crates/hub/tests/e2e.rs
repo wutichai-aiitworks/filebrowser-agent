@@ -1,6 +1,7 @@
-//! End to end with the real binaries as separate processes: `fbhub run`
-//! and `filebrowser-agent run`, configured through files and driven only
-//! through the CLI (`fbhub agents|status|disconnect`) and signals.
+//! End to end with the real binaries as separate processes: `fbhub run`,
+//! `filebrowser-agent enroll` and `filebrowser-agent run`, configured
+//! through files and driven only through the CLI and signals, exactly as
+//! an operator would.
 //!
 //! The agent binary is the workspace sibling of `fbhub`; `cargo test
 //! --workspace` builds both. This test fails rather than skips when it is
@@ -124,7 +125,7 @@ struct Site {
     dir: tempfile::TempDir,
     hub_pin: String,
     socket: String,
-    addr: String,
+    config: PathBuf,
 }
 
 impl Site {
@@ -132,30 +133,41 @@ impl Site {
         self.dir.path().join(name)
     }
 
-    /// A new agent key; returns (agent id, pin).
-    fn agent_key(&self, name: &str) -> (String, String) {
-        let key = self.path(&format!("{name}.key"));
-        let out = cli(&agent_bin(), &["keygen", "--key", key.to_str().unwrap()]);
-        (
-            last_field(&out, "agent id:"),
-            last_field(&out, "fingerprint:"),
-        )
+    fn hub(&self, args: &[&str]) -> String {
+        let mut v = args.to_vec();
+        v.extend(["--socket", &self.socket]);
+        cli(&hub_bin(), &v)
     }
 
-    fn agent_config(&self, name: &str, hub_pin: &str) -> PathBuf {
-        let cfg = self.path(&format!("{name}.toml"));
-        let key = self.path(&format!("{name}.key"));
-        write_private(
-            &cfg,
-            &format!(
-                "key = {key:?}\n[hub]\naddress = \"{}\"\npin = \"{hub_pin}\"\n",
-                self.addr
-            ),
+    fn start_hub(&self, log: &str) -> Proc {
+        let hub = spawn(
+            &hub_bin(),
+            &["run", "--config", self.config.to_str().unwrap()],
+            self.path(log),
         );
-        cfg
+        let socket = PathBuf::from(&self.socket);
+        wait_until("control socket", || socket.exists());
+        hub
     }
 
-    fn run_agent(&self, name: &str, cfg: &Path) -> Proc {
+    /// `fbhub token NAME` → the enrollment string.
+    fn token(&self, name: &str) -> String {
+        last_field(&self.hub(&["token", name]), "enrollment:")
+    }
+
+    /// `filebrowser-agent enroll` into `<name>.key` / `<name>.toml`.
+    fn enroll(&self, name: &str, token: &str) -> std::process::Output {
+        let key = self.path(&format!("{name}.key"));
+        let cfg = self.path(&format!("{name}.toml"));
+        Command::new(agent_bin())
+            .args(["enroll", token, "--key", key.to_str().unwrap()])
+            .args(["--config", cfg.to_str().unwrap()])
+            .output()
+            .unwrap()
+    }
+
+    fn run_agent(&self, name: &str) -> Proc {
+        let cfg = self.path(&format!("{name}.toml"));
         spawn(
             &agent_bin(),
             &["run", "--config", cfg.to_str().unwrap()],
@@ -164,102 +176,167 @@ impl Site {
     }
 
     fn agents(&self) -> String {
-        cli(&hub_bin(), &["agents", "--socket", &self.socket])
+        self.hub(&["agents"])
     }
 }
 
-/// Keys, config and a running hub that enrols `enrolled` pins.
-fn site(enrolled: impl FnOnce(&Site) -> Vec<String>) -> (Site, Proc) {
+/// Keys, config and a running hub with an empty registry.
+fn site() -> (Site, Proc) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let hub_key = dir.path().join("hub.key");
     let out = cli(&hub_bin(), &["keygen", "--key", hub_key.to_str().unwrap()]);
-    let s = Site {
-        hub_pin: last_field(&out, "hub pin:"),
-        socket: dir
-            .path()
-            .join("control.sock")
-            .to_str()
-            .unwrap()
-            .to_string(),
-        addr: format!("127.0.0.1:{}", free_port()),
-        dir,
-    };
-    let pins = enrolled(&s)
-        .iter()
-        .map(|p| format!("{p:?}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(s.dir.path()).unwrap());
-    let cfg = s.path("hub.toml");
+    let socket = dir.path().join("control.sock");
+    let state = dir.path().join("state.json");
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir.path()).unwrap());
+    let config = dir.path().join("hub.toml");
     write_private(
-        &cfg,
+        &config,
         &format!(
-            "key = {hub_key:?}\nlisten = \"{}\"\nallow = [\"127.0.0.0/8\"]\nagents = [{pins}]\n\
-             heartbeat_secs = 1\n[control]\nsocket = {:?}\nallow_uids = [{uid}]\n",
-            s.addr, s.socket
+            "key = {hub_key:?}\nlisten = \"127.0.0.1:{}\"\nallow = [\"127.0.0.0/8\"]\n\
+             state = {state:?}\nheartbeat_secs = 1\n[control]\nsocket = {socket:?}\nallow_uids = [{uid}]\n",
+            free_port()
         ),
     );
-    let hub = spawn(
-        &hub_bin(),
-        &["run", "--config", cfg.to_str().unwrap()],
-        s.path("hub.log"),
-    );
-    let socket = PathBuf::from(&s.socket);
-    wait_until("control socket", || socket.exists());
+    let s = Site {
+        hub_pin: last_field(&out, "hub pin:"),
+        socket: socket.to_str().unwrap().to_string(),
+        config,
+        dir,
+    };
+    let hub = s.start_hub("hub.log");
     (s, hub)
 }
 
 #[test]
-fn hub_and_agent_binaries_session_lifecycle() {
-    let mut agent_id = String::new();
-    let (s, mut hub) = site(|s| {
-        let (id, pin) = s.agent_key("a");
-        agent_id = id;
-        vec![pin]
-    });
-    let status = cli(&hub_bin(), &["status", "--socket", &s.socket]);
+fn binaries_enroll_approve_session_revoke() {
+    let (s, mut hub) = site();
+    let status = s.hub(&["status"]);
     assert!(status.contains(&s.hub_pin), "{status}");
 
-    let mut agent = s.run_agent("a", &s.agent_config("a", &s.hub_pin));
-    wait_until("agent listed", || s.agents().contains(&agent_id));
-
-    let out = cli(
-        &hub_bin(),
-        &["disconnect", &agent_id, "--socket", &s.socket],
+    // Admin issues a token; the target enrolls with it.
+    let token = s.token("web-1");
+    assert!(token.starts_with("fbe1."), "{token}");
+    let out = s.enroll("a", &token);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "enroll: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    assert!(out.contains("disconnected"), "{out}");
+    assert!(stdout.contains("PENDING"), "{stdout}");
+    let id = last_field(&stdout, "agent id:");
+    let fp = last_field(&stdout, "fingerprint:");
+    let mode = std::fs::metadata(s.path("a.key"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "key file mode");
+
+    // Pending, and the token is spent.
+    let list = s.hub(&["enrollments"]);
+    assert!(list.contains(&id) && list.contains("pending"), "{list}");
+    assert!(!list.contains("token "), "{list}");
+    let again = s.enroll("b", &token);
+    assert!(
+        !again.status.success(),
+        "a spent token enrolled a second host"
+    );
+    assert!(!s.path("b.toml").exists());
+
+    // Approve only with the fingerprint printed on the target.
+    let wrong = Command::new(hub_bin())
+        .args(["approve", &id, &s.hub_pin, "--socket", &s.socket])
+        .output()
+        .unwrap();
+    assert!(
+        !wrong.status.success(),
+        "approved with the wrong fingerprint"
+    );
+    assert!(s.hub(&["approve", &id, &fp]).contains("active"));
+
+    let mut agent = s.run_agent("a");
+    wait_until("agent listed", || s.agents().contains(&id));
+    assert!(s.hub(&["disconnect", &id]).contains("disconnected"));
     wait_until("agent reconnected", || {
         hub.log().matches("\"agent connected\"").count() >= 2
     });
-    wait_until("agent listed again", || s.agents().contains(&agent_id));
+    wait_until("agent listed again", || s.agents().contains(&id));
 
-    agent.signal("-INT");
-    assert!(agent.wait_exit().success(), "agent:\n{}", agent.log());
-    wait_until("agent gone", || !s.agents().contains(&agent_id));
+    // Revoke: the agent deletes its key and exits 3; nothing reconnects.
+    let out = s.hub(&["revoke", &id]);
+    assert!(
+        out.contains("revoked") && out.contains("told Revoked"),
+        "{out}"
+    );
+    let st = agent.wait_exit();
+    assert_eq!(st.code(), Some(3), "agent:\n{}", agent.log());
+    assert!(!s.path("a.key").exists(), "revoked key left on disk");
+    wait_until("agent gone", || !s.agents().contains(&id));
 
+    // Registry survives a restart.
     hub.signal("-TERM");
     assert!(hub.wait_exit().success(), "hub:\n{}", hub.log());
     assert!(!Path::new(&s.socket).exists(), "control socket left behind");
+    let mut hub = s.start_hub("hub2.log");
+    let list = s.hub(&["enrollments"]);
+    assert!(list.contains(&id) && list.contains("revoked"), "{list}");
+    hub.signal("-TERM");
+    assert!(hub.wait_exit().success(), "hub:\n{}", hub.log());
 }
 
 #[test]
-fn hub_and_agent_binaries_refuse_strangers() {
-    let (s, hub) = site(|s| vec![s.agent_key("enrolled").1]);
+fn binaries_refuse_strangers() {
+    let (s, hub) = site();
+    let enrolled = s.token("enrolled");
+    assert!(s.enroll("enrolled", &enrolled).status.success());
 
-    // An agent pinned to some other hub key refuses this hub.
-    let (_, other_pin) = s.agent_key("other-hub");
-    s.agent_key("pinned-wrong");
-    let wrong = s.run_agent("pinned-wrong", &s.agent_config("pinned-wrong", &other_pin));
-    // An agent the hub never enrolled is refused by the hub.
-    let (stranger_id, _) = s.agent_key("stranger");
-    let _stranger = s.run_agent("stranger", &s.agent_config("stranger", &s.hub_pin));
-
-    wait_until("wrong pin refused", || {
-        wrong.log().contains("does not match pinned")
-    });
+    // An agent configured by hand (never enrolled) is refused by the hub.
+    let key = s.path("stranger.key");
+    let out = cli(&agent_bin(), &["keygen", "--key", key.to_str().unwrap()]);
+    let stranger_id = last_field(&out, "agent id:");
+    write_private(
+        &s.path("stranger.toml"),
+        &format!(
+            "key = {key:?}\n[hub]\naddress = \"{}\"\npin = \"{}\"\n",
+            hub_address(&s),
+            s.hub_pin
+        ),
+    );
+    let _stranger = s.run_agent("stranger");
     wait_until("stranger refused", || hub.log().contains("is not enrolled"));
+
+    // A token whose hub pin was tampered with is refused by the agent
+    // before it sends anything.
+    let token = s.token("tampered");
+    let (_, other_pin) = {
+        let k = s.path("other-hub.key");
+        let o = cli(&hub_bin(), &["keygen", "--key", k.to_str().unwrap()]);
+        ((), last_field(&o, "hub pin:"))
+    };
+    let tampered = token.replace(&s.hub_pin, &other_pin);
+    let out = s.enroll("tampered", &tampered);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("does not match pinned"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!s.path("tampered.toml").exists());
+    // The real token was not spent by the tampered attempt.
+    assert!(s.hub(&["enrollments"]).contains("token "));
+
     let listed = s.agents();
     assert!(!listed.contains(&stranger_id), "{listed}");
     assert!(listed.trim().is_empty(), "{listed}");
+}
+
+fn hub_address(s: &Site) -> String {
+    let text = std::fs::read_to_string(&s.config).unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix("listen = "))
+        .unwrap()
+        .trim_matches('"')
+        .to_string()
 }

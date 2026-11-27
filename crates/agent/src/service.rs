@@ -1,8 +1,15 @@
-//! The Agent gRPC service. P0: `Hello` and `Heartbeat` only. File
+//! The Agent gRPC service. P0: `Hello` and `Heartbeat`. P1: `Enroll` and
+//! `EnrollResult` (only on an enrollment connection) and `Revoke`. File
 //! operations arrive in P2 (read-only) and P3 (write, no delete in v1).
+//!
+//! Every RPC here is called by the hub; the agent only answers. Outcomes
+//! the connection loop must act on (revoked, enrollment result) leave the
+//! service as [`Event`]s.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fbagent_core::enroll::EnrollToken;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -13,7 +20,10 @@ pub mod pb {
 }
 
 use pb::agent_server::Agent;
-use pb::{HeartbeatEvent, HeartbeatRequest, HelloRequest, HelloResponse};
+use pb::{
+    EnrollRequest, EnrollResponse, EnrollResultRequest, EnrollResultResponse, HeartbeatEvent,
+    HeartbeatRequest, HelloRequest, HelloResponse, RevokeRequest, RevokeResponse,
+};
 
 pub use fbagent_core::limits::PROTOCOL_VERSION;
 /// Heartbeat interval bounds; the CP's request is clamped into them.
@@ -31,16 +41,71 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// Something the hub told the agent that ends the connection's purpose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The hub revoked this agent.
+    Revoked,
+    /// The hub's answer to an enrollment.
+    EnrollResult {
+        accepted: bool,
+        agent_id: String,
+        reason: String,
+    },
+}
+
+/// What the service may do on this connection.
+#[derive(Debug, Clone)]
+enum Mode {
+    /// A normal session of an active agent.
+    Session,
+    /// A one-shot enrollment: the token is handed out at most once.
+    Enroll(Arc<Mutex<Option<EnrollToken>>>),
+}
+
 /// Implements the Agent service.
 #[derive(Debug, Clone)]
 pub struct AgentService {
     agent_id: String,
     version: String,
+    mode: Mode,
+    events: Option<mpsc::Sender<Event>>,
 }
 
 impl AgentService {
+    /// A session service with no event listener.
     pub fn new(agent_id: String, version: String) -> Self {
-        Self { agent_id, version }
+        Self {
+            agent_id,
+            version,
+            mode: Mode::Session,
+            events: None,
+        }
+    }
+
+    /// Serves an enrollment connection presenting `token`.
+    #[must_use]
+    pub fn enrolling(mut self, token: EnrollToken) -> Self {
+        self.mode = Mode::Enroll(Arc::new(Mutex::new(Some(token))));
+        self
+    }
+
+    /// Sends [`Event`]s to `tx`.
+    #[must_use]
+    pub fn with_events(mut self, tx: mpsc::Sender<Event>) -> Self {
+        self.events = Some(tx);
+        self
+    }
+
+    fn emit(&self, ev: Event) {
+        if let Some(tx) = &self.events {
+            // Capacity is ample: each event ends the connection's purpose.
+            let _ = tx.try_send(ev);
+        }
+    }
+
+    fn not_enrolling() -> Status {
+        Status::failed_precondition("this connection is not enrolling")
     }
 }
 
@@ -101,6 +166,55 @@ impl Agent for AgentService {
         });
         Ok(Response::new(ReceiverStream::new(rx)))
     }
+
+    async fn enroll(&self, _: Request<EnrollRequest>) -> Result<Response<EnrollResponse>, Status> {
+        let Mode::Enroll(slot) = &self.mode else {
+            tracing::warn!(rpc = "Enroll", "refused: not enrolling");
+            return Err(Self::not_enrolling());
+        };
+        let token = slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| Status::failed_precondition("token already presented"))?;
+        tracing::info!(rpc = "Enroll", token = %token.id, "presenting enrollment token");
+        Ok(Response::new(EnrollResponse {
+            token_id: token.id.clone(),
+            secret: token.secret().to_vec(),
+        }))
+    }
+
+    async fn enroll_result(
+        &self,
+        req: Request<EnrollResultRequest>,
+    ) -> Result<Response<EnrollResultResponse>, Status> {
+        let Mode::Enroll(slot) = &self.mode else {
+            return Err(Self::not_enrolling());
+        };
+        if slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            return Err(Status::failed_precondition("no token was presented"));
+        }
+        let r = req.into_inner();
+        self.emit(Event::EnrollResult {
+            accepted: r.accepted,
+            agent_id: r.agent_id,
+            reason: r.reason,
+        });
+        Ok(Response::new(EnrollResultResponse {}))
+    }
+
+    async fn revoke(&self, _: Request<RevokeRequest>) -> Result<Response<RevokeResponse>, Status> {
+        if matches!(self.mode, Mode::Enroll(_)) {
+            return Err(Status::failed_precondition("not enrolled yet"));
+        }
+        tracing::warn!(rpc = "Revoke", "revoked by the control plane");
+        self.emit(Event::Revoked);
+        Ok(Response::new(RevokeResponse {}))
+    }
 }
 
 #[cfg(test)]
@@ -150,5 +264,84 @@ mod tests {
         assert_eq!(first.seq, 1);
         assert!(first.tasks >= 1);
         drop(st); // the sender task must notice and exit
+    }
+
+    fn token() -> EnrollToken {
+        use fbagent_core::enroll;
+        use fbagent_core::identity::NodeKey;
+        EnrollToken::new(
+            enroll::generate_token_id().unwrap(),
+            *enroll::generate_secret().unwrap(),
+            NodeKey::generate().unwrap().pin(),
+            "10.8.0.1:8443".into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn session_mode_refuses_enroll_and_reports_revoke() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let s = AgentService::new("id".into(), "v".into()).with_events(tx);
+        let e = s.enroll(Request::new(EnrollRequest {})).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        let e = s
+            .enroll_result(Request::new(EnrollResultRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        s.revoke(Request::new(RevokeRequest {})).await.unwrap();
+        assert_eq!(rx.recv().await, Some(Event::Revoked));
+        // Without a listener, Revoke still answers.
+        AgentService::new("id".into(), "v".into())
+            .revoke(Request::new(RevokeRequest {}))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn enroll_mode_presents_token_once() {
+        let t = token();
+        let (tx, mut rx) = mpsc::channel(4);
+        let s = AgentService::new("id".into(), "v".into())
+            .enrolling(t.clone())
+            .with_events(tx);
+        let early = s
+            .enroll_result(Request::new(EnrollResultRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            early.code(),
+            tonic::Code::FailedPrecondition,
+            "result before token"
+        );
+        let got = s
+            .enroll(Request::new(EnrollRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.token_id, t.id);
+        assert_eq!(got.secret, t.secret().to_vec());
+        let again = s.enroll(Request::new(EnrollRequest {})).await.unwrap_err();
+        assert_eq!(
+            again.code(),
+            tonic::Code::FailedPrecondition,
+            "token presented twice"
+        );
+        let e = s.revoke(Request::new(RevokeRequest {})).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        s.enroll_result(Request::new(EnrollResultRequest {
+            accepted: true,
+            agent_id: "id".into(),
+            reason: String::new(),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            rx.recv().await,
+            Some(Event::EnrollResult {
+                accepted: true,
+                agent_id: "id".into(),
+                reason: String::new()
+            })
+        );
     }
 }

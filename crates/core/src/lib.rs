@@ -3,10 +3,12 @@
 //! - [`identity`]: ed25519 node keys, SPKI pins, agent IDs.
 //! - [`tls`]: the TLS 1.3 policy and pinning verifiers for both ends.
 //! - [`limits`]: protocol constants and caps both ends enforce.
+//! - [`enroll`]: the one-time enrollment string (`fbe1.…`).
 //! - [`file`]: the hardened reader for root-owned config files.
 //!
 //! Design and threat model: `filebrowser/docs/features/agents.md`.
 
+pub mod enroll;
 pub mod file;
 pub mod identity;
 pub mod tls;

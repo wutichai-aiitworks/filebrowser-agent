@@ -4,11 +4,11 @@ key    = "/var/lib/fbhub/hub.key"   # created by: fbhub keygen
 listen = "10.8.0.1:8443"            # the hub's WireGuard/VPN address; 0.0.0.0 is refused
 allow  = ["10.8.0.0/24"]            # agent source prefixes, checked before TLS; /0 is refused
 
-# Enrolled agent pins (each agent prints its own: `filebrowser-agent fingerprint`).
-# P0 only: P1 replaces this list with the enrollment store (pending -> approve -> revoke).
-agents = [
-  # "sha256:…",
-]
+# Enrollment registry: pending / active / revoked agents and outstanding
+# token hashes. Public data only, but fbhub-owned, mode 0600 (it checks).
+# Agents are added with `fbhub token NAME` + `filebrowser-agent enroll`,
+# then `fbhub approve ID FINGERPRINT` (or the filebrowser UI).
+state = "/var/lib/fbhub/state.json"
 
 # max_handshakes = 32   # concurrent in-flight handshakes
 # heartbeat_secs = 15   # a session silent for 3 intervals is closed

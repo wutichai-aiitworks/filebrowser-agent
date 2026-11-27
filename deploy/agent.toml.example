@@ -1,6 +1,8 @@
 # /etc/filebrowser-agent/agent.toml — owner root:root, mode 0644.
 # The agent runs as the unprivileged "fbagent" user and can only read this.
-key = "/var/lib/filebrowser-agent/agent.key"   # created by: filebrowser-agent keygen
+# Normally written by `filebrowser-agent enroll 'fbe1.…'`; this example
+# documents the format for hand-written setups.
+key = "/var/lib/filebrowser-agent/agent.key"   # created by enroll (or keygen); chown fbagent, mode 0600
 
 [hub]
 # fbhub's agent listener, on the WireGuard / VPN network only.

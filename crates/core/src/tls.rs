@@ -5,8 +5,9 @@
 //! - Mutual, pinned, no CA. Each side presents one self-signed ed25519
 //!   certificate. The agent accepts exactly the pinned hub key, and the hub
 //!   accepts only enrolled agent keys.
-//! - No resumption, no 0-RTT, no SNI. ALPN `fbagent/1` is required, which
-//!   both ends check after the handshake.
+//! - No resumption, no 0-RTT, no SNI. ALPN is required, and both ends check
+//!   it after the handshake: `fbagent/1` for a session, `fbagent-enroll/1`
+//!   for a one-shot enrollment. The agent offers exactly one of them.
 //!
 //! The verifiers below *replace* rustls's WebPKI verifiers, so they must do
 //! both jobs themselves:
@@ -29,8 +30,12 @@ use rustls::{
 
 use crate::identity::Pin;
 
-/// The only ALPN protocol either side accepts.
+/// ALPN of a normal session: an active agent serving `fbagent.v1.Agent`.
 pub const ALPN: &[u8] = b"fbagent/1";
+/// ALPN of a one-shot enrollment connection. The hub answers it only by
+/// asking the agent for its token (`Agent.Enroll`); it never yields a
+/// session.
+pub const ENROLL_ALPN: &[u8] = b"fbagent-enroll/1";
 
 /// Decides whether an agent key is enrolled and active. Called during the
 /// handshake, before any application data flows, and again after it.
@@ -202,18 +207,20 @@ impl ClientCertVerifier for EnrolledClientVerifier {
 }
 
 /// The agent's client config: its key as client certificate, the hub
-/// accepted only if it matches `hub_pin`.
+/// accepted only if it matches `hub_pin`, offering only `alpn`
+/// ([`ALPN`] or [`ENROLL_ALPN`]).
 pub fn client_config(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
     hub_pin: Pin,
+    alpn: &[u8],
 ) -> Result<ClientConfig, TlsError> {
     let mut cfg = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous() // the custom verifier IS the trust decision; see module docs
         .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(hub_pin)))
         .with_client_auth_cert(vec![cert], key)?;
-    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    cfg.alpn_protocols = vec![alpn.to_vec()];
     cfg.resumption = rustls::client::Resumption::disabled(); // full handshake every time, no 0-RTT
     cfg.enable_early_data = false;
     cfg.enable_sni = false; // no meaningful name; don't leak one
@@ -221,7 +228,8 @@ pub fn client_config(
 }
 
 /// The hub's server config: a client certificate is mandatory, and only
-/// keys `authorize` approves are accepted.
+/// keys `authorize` approves are accepted. Both ALPNs are offered; the hub
+/// decides per connection what each may do.
 pub fn server_config(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
@@ -231,7 +239,7 @@ pub fn server_config(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(EnrolledClientVerifier::new(authorize)))
         .with_single_cert(vec![cert], key)?;
-    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    cfg.alpn_protocols = vec![ALPN.to_vec(), ENROLL_ALPN.to_vec()];
     // Full handshake every time: no tickets, no stateful resumption, no 0-RTT.
     cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     cfg.send_tls13_tickets = 0;
@@ -298,12 +306,14 @@ mod tests {
         let k = NodeKey::generate().unwrap();
         let (cert, der) = k.tls_identity().unwrap();
         let s = server_config(cert.clone(), der.clone_key(), Arc::new(|_: &Pin| true)).unwrap();
-        assert_eq!(s.alpn_protocols, vec![ALPN.to_vec()]);
+        assert_eq!(s.alpn_protocols, vec![ALPN.to_vec(), ENROLL_ALPN.to_vec()]);
         assert_eq!(s.send_tls13_tickets, 0);
         assert_eq!(s.max_early_data_size, 0);
-        let c = client_config(cert, der, k.pin()).unwrap();
+        let c = client_config(cert.clone(), der.clone_key(), k.pin(), ALPN).unwrap();
         assert!(!c.enable_sni);
         assert!(!c.enable_early_data);
         assert_eq!(c.alpn_protocols, vec![ALPN.to_vec()]);
+        let e = client_config(cert, der, k.pin(), ENROLL_ALPN).unwrap();
+        assert_eq!(e.alpn_protocols, vec![ENROLL_ALPN.to_vec()]);
     }
 }

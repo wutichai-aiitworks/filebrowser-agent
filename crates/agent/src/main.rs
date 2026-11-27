@@ -1,27 +1,39 @@
 //! filebrowser-agent CLI.
 //!
 //! ```text
+//! filebrowser-agent enroll 'fbe1.…' [--key PATH] [--config PATH]
 //! filebrowser-agent keygen      [--key /var/lib/filebrowser-agent/agent.key]
 //! filebrowser-agent fingerprint [--key /var/lib/filebrowser-agent/agent.key]
+//! filebrowser-agent status      [--config /etc/filebrowser-agent/agent.toml]
 //! filebrowser-agent run         [--config /etc/filebrowser-agent/agent.toml]
 //! filebrowser-agent version
 //! ```
+//!
+//! `run` exits with status 3 after the hub revokes the agent (its key is
+//! deleted first); the systemd unit sets `RestartPreventExitStatus=3`.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use filebrowser_agent::agent::Agent;
+use fbagent_core::enroll::EnrollToken;
+use filebrowser_agent::agent::{Agent, Stopped};
 use filebrowser_agent::config::Config;
 use filebrowser_agent::identity::NodeKey;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_KEY: &str = "/var/lib/filebrowser-agent/agent.key";
 const DEFAULT_CONFIG: &str = "/etc/filebrowser-agent/agent.toml";
-const USAGE: &str =
-    "usage: filebrowser-agent <keygen|fingerprint|run|version> [--key PATH | --config PATH]";
+const USAGE: &str = "usage: filebrowser-agent <enroll TOKEN|keygen|fingerprint|status|run|version> \
+                     [--key PATH] [--config PATH]";
+/// Exit status after revocation.
+const EXIT_REVOKED: u8 = 3;
 
 type Res = Result<(), Box<dyn std::error::Error>>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("revoked by the control plane; the key was deleted. Re-enroll with a new token.")]
+struct Revoked;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,39 +41,92 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("filebrowser-agent: {e}");
-            ExitCode::FAILURE
+            if e.is::<Revoked>() {
+                ExitCode::from(EXIT_REVOKED)
+            } else {
+                ExitCode::FAILURE
+            }
         }
+    }
+}
+
+/// Parsed arguments: positionals, then `--name value` pairs from `allowed`.
+struct Args {
+    pos: Vec<String>,
+    key: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+
+fn parse(rest: &[String], positionals: usize, allowed: &[&str]) -> Result<Args, String> {
+    let bad = || format!("bad arguments\n{USAGE}");
+    if rest.len() < positionals {
+        return Err(bad());
+    }
+    let (pos, mut flags) = rest.split_at(positionals);
+    let mut a = Args {
+        pos: pos.to_vec(),
+        key: None,
+        config: None,
+    };
+    while let [name, value, tail @ ..] = flags {
+        if !allowed.contains(&name.as_str()) {
+            return Err(bad());
+        }
+        let slot = match name.as_str() {
+            "--key" => &mut a.key,
+            _ => &mut a.config,
+        };
+        if slot.replace(PathBuf::from(value)).is_some() {
+            return Err(bad());
+        }
+        flags = tail;
+    }
+    if flags.is_empty() { Ok(a) } else { Err(bad()) }
+}
+
+impl Args {
+    fn key(&self) -> PathBuf {
+        self.key.clone().unwrap_or_else(|| DEFAULT_KEY.into())
+    }
+    fn config(&self) -> PathBuf {
+        self.config.clone().unwrap_or_else(|| DEFAULT_CONFIG.into())
     }
 }
 
 fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     match cmd.as_str() {
+        "enroll" => {
+            let a = parse(rest, 1, &["--key", "--config"])?;
+            enroll(&a.pos[0], &a.key(), &a.config(), out)
+        }
         "keygen" => {
-            let path = flag(rest, "--key", DEFAULT_KEY)?;
+            let path = parse(rest, 0, &["--key"])?.key();
             let key = NodeKey::generate()?;
             key.write_file(&path)?;
             print_identity(out, &key)
         }
         "fingerprint" => {
-            let key = NodeKey::load_file(&flag(rest, "--key", DEFAULT_KEY)?)?;
+            let key = NodeKey::load_file(&parse(rest, 0, &["--key"])?.key())?;
             print_identity(out, &key)
         }
-        "run" => run(&flag(rest, "--config", DEFAULT_CONFIG)?),
+        "status" => {
+            let cfg = Config::load(&parse(rest, 0, &["--config"])?.config())?;
+            let key = NodeKey::load_file(&cfg.key)?;
+            print_identity(out, &key)?;
+            writeln!(
+                out,
+                "hub:         {}\nhub pin:     {}",
+                cfg.hub_address, cfg.hub_pin
+            )?;
+            Ok(())
+        }
+        "run" => run(&parse(rest, 0, &["--config"])?.config()),
         "version" => {
             writeln!(out, "{}", filebrowser_agent::VERSION)?;
             Ok(())
         }
         _ => Err(format!("unknown command {cmd:?}\n{USAGE}").into()),
-    }
-}
-
-/// Accepts either no arguments (default) or exactly `<name> <value>`.
-fn flag(rest: &[String], name: &str, default: &str) -> Result<PathBuf, String> {
-    match rest {
-        [] => Ok(PathBuf::from(default)),
-        [n, v] if n == name => Ok(PathBuf::from(v)),
-        _ => Err(format!("expected optional {name} PATH\n{USAGE}")),
     }
 }
 
@@ -71,7 +136,91 @@ fn print_identity(out: &mut dyn Write, key: &NodeKey) -> Res {
     Ok(())
 }
 
-fn run(config: &std::path::Path) -> Res {
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+}
+
+/// A TOML basic string. Control characters are refused rather than
+/// escaped: no sane path contains them.
+fn toml_str(s: &str) -> Result<String, String> {
+    if s.chars().any(char::is_control) {
+        return Err(format!("{s:?} contains control characters"));
+    }
+    Ok(format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// Enrolls this host: pins the hub from the token, presents the token
+/// once, and on acceptance writes the config. The agent is then pending
+/// until an admin approves it after comparing the fingerprint printed here.
+fn enroll(token: &str, key_path: &Path, config: &Path, out: &mut dyn Write) -> Res {
+    let token = EnrollToken::parse(token)?;
+    if config.exists() {
+        return Err(format!(
+            "{} already exists; this host is configured. Remove it (and the key) to enroll again.",
+            config.display()
+        )
+        .into());
+    }
+    let key = if key_path.exists() {
+        writeln!(out, "using existing key {}", key_path.display())?;
+        NodeKey::load_file(key_path)?
+    } else {
+        let k = NodeKey::generate()?;
+        k.write_file(key_path)?;
+        writeln!(out, "generated key {}", key_path.display())?;
+        k
+    };
+    let key_text = key_path
+        .to_str()
+        .ok_or("key path must be UTF-8")
+        .map(toml_str)??;
+    let text = format!(
+        "# Written by `filebrowser-agent enroll`. Owner root:root, mode 0644.\n\
+         key = {key_text}\n\n[hub]\naddress = {}\npin = \"{}\"\n",
+        toml_str(&token.address)?,
+        token.hub_pin
+    );
+    Config::parse(&text)?; // never write a config `run` would refuse
+
+    let agent = Agent::enrolling(token, &key, filebrowser_agent::VERSION.to_string())?;
+    runtime()?.block_on(async {
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            c.cancel();
+        });
+        agent.enroll(&cancel).await
+    })?;
+
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(config)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    print_identity(out, &key)?;
+    writeln!(
+        out,
+        "wrote {}\n\n\
+         PENDING: in filebrowser, compare the fingerprint above with the one shown\n\
+         for this agent, and approve it only if they match. Then start the agent\n\
+         (systemctl enable --now filebrowser-agent).",
+        config.display()
+    )?;
+    Ok(())
+}
+
+fn run(config: &Path) -> Res {
     let cfg = Config::load(config)?;
     let key = NodeKey::load_file(&cfg.key)?;
     tracing_subscriber::fmt()
@@ -86,10 +235,7 @@ fn run(config: &std::path::Path) -> Res {
         filebrowser_agent::VERSION.to_string(),
     )?;
     drop(key); // the TLS config holds what it needs
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async move {
+    let stopped = runtime()?.block_on(async move {
         let cancel = CancellationToken::new();
         let c = cancel.clone();
         tokio::spawn(async move {
@@ -97,10 +243,24 @@ fn run(config: &std::path::Path) -> Res {
             c.cancel();
         });
         tracing::info!(agent = agent.id(), version = filebrowser_agent::VERSION, hub = %cfg.hub_address, "starting");
-        agent.run(cancel).await;
-        tracing::info!("stopped");
+        agent.run(cancel).await
     });
-    Ok(())
+    match stopped {
+        Stopped::Cancelled => {
+            tracing::info!("stopped");
+            Ok(())
+        }
+        Stopped::Revoked => {
+            // The key is useless now; delete it so it can't be reused.
+            match std::fs::remove_file(&cfg.key) {
+                Ok(()) => tracing::warn!(key = %cfg.key.display(), "revoked: key deleted"),
+                Err(e) => {
+                    tracing::error!(key = %cfg.key.display(), error = %e, "revoked: could not delete key")
+                }
+            }
+            Err(Revoked.into())
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -147,6 +307,67 @@ mod tests {
     }
 
     #[test]
+    fn toml_strings_escape_and_refuse_controls() {
+        assert_eq!(toml_str(r#"/a"b\c"#).unwrap(), r#""/a\"b\\c""#);
+        assert!(toml_str("/a\nb").is_err());
+    }
+
+    #[test]
+    fn status_reads_config_and_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("a.key");
+        let k = NodeKey::generate().unwrap();
+        k.write_file(&key).unwrap();
+        let cfg = dir.path().join("agent.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "key = {}\n[hub]\naddress = \"10.8.0.1:8443\"\npin = \"{}\"\n",
+                toml_str(key.to_str().unwrap()).unwrap(),
+                k.pin()
+            ),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        dispatch(&s(&["status", "--config", cfg.to_str().unwrap()]), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(&k.pin().agent_id()) && out.contains("10.8.0.1:8443"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn enroll_refuses_existing_config_before_connecting() {
+        use fbagent_core::enroll;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("agent.toml");
+        std::fs::write(&cfg, "x").unwrap();
+        let token = EnrollToken::new(
+            enroll::generate_token_id().unwrap(),
+            *enroll::generate_secret().unwrap(),
+            NodeKey::generate().unwrap().pin(),
+            "127.0.0.1:1".into(),
+        )
+        .to_string();
+        let key = dir.path().join("a.key");
+        let err = dispatch(
+            &s(&[
+                "enroll",
+                &token,
+                "--key",
+                key.to_str().unwrap(),
+                "--config",
+                cfg.to_str().unwrap(),
+            ]),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert!(!key.exists(), "no key generated when refusing");
+    }
+
+    #[test]
     fn rejects_bad_invocations() {
         let mut out = Vec::new();
         dispatch(&s(&["version"]), &mut out).unwrap();
@@ -158,6 +379,12 @@ mod tests {
             vec!["keygen", "--key"],
             vec!["fingerprint", "--key", "/nonexistent"],
             vec!["run", "--config", "/nonexistent"],
+            vec!["run", "--key", "x"],
+            vec!["status", "--config", "/nonexistent"],
+            vec!["keygen", "--key", "a", "--key", "b"],
+            vec!["enroll"],
+            vec!["enroll", "not-a-token"],
+            vec!["enroll", "fbe1.x", "--bogus", "y"],
         ] {
             assert!(dispatch(&s(&args), &mut Vec::new()).is_err(), "{args:?}");
         }

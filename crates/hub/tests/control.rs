@@ -3,18 +3,25 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fbagent_core::enroll::EnrollToken;
 use fbagent_core::identity::{NodeKey, Pin};
 use fbhub::control::{self, ControlConfig, ControlError};
 use fbhub::hub::{Hub, HubConfig};
-use fbhub::pb::hub::{DisconnectRequest, ListAgentsRequest, StatusRequest};
-use filebrowser_agent::agent::Agent;
+use fbhub::pb::hub::{
+    AgentState, ApproveRequest, CancelTokenRequest, DisconnectRequest, IssueTokenRequest,
+    ListAgentsRequest, ListEnrollmentsRequest, RevokeRequest, StatusRequest,
+};
+use filebrowser_agent::agent::{Agent, Stopped};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tonic::Code;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -35,7 +42,7 @@ fn hub(agents: &[Pin]) -> Arc<Hub> {
     let enrolled = agents.to_vec();
     Hub::new(HubConfig {
         key: NodeKey::generate().unwrap(),
-        authorize: Arc::new(move |p: &Pin| enrolled.iter().any(|q| q.ct_eq(p))),
+        registry: common::registry(&enrolled),
         allow: vec!["127.0.0.0/8".parse().unwrap()],
         max_handshakes: 0,
         heartbeat: Some(Duration::from_secs(1)),
@@ -195,4 +202,156 @@ async fn bind_refusals() {
         .await
         .unwrap_err();
     assert!(matches!(err, ControlError::Io(..)));
+}
+
+/// The whole P1 lifecycle as filebrowser drives it: only control API calls
+/// on the hub side, the real agent library on the other.
+#[tokio::test]
+async fn enrollment_over_the_control_api() {
+    let hub = hub(&[]);
+    let (_dir, sock, uid) = sock_dir();
+    let ctl = control::bind(ControlConfig {
+        socket: sock.clone(),
+        allow_uids: vec![uid],
+    })
+    .unwrap();
+    let cancel = CancellationToken::new();
+    tokio::spawn(ctl.serve(hub.clone(), cancel.clone()));
+    let mut c = control::connect(&sock).await.unwrap();
+    let issue = |name: &str, ttl| IssueTokenRequest {
+        name: name.into(),
+        expected_host: String::new(),
+        ttl_secs: ttl,
+    };
+
+    // Not serving agents yet: there is no address to put in a token.
+    let e = c.issue_token(issue("web-1", 0)).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable);
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h = hub.clone();
+    tokio::spawn(async move { h.serve(ln).await });
+    while hub.advertised().is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    for (req, code) in [
+        (issue("bad name", 0), Code::InvalidArgument),
+        (issue("web-1", 901), Code::InvalidArgument),
+    ] {
+        assert_eq!(c.issue_token(req).await.unwrap_err().code(), code);
+    }
+    let r = c.issue_token(issue("web-1", 0)).await.unwrap().into_inner();
+    assert_eq!(
+        c.issue_token(issue("web-1", 0)).await.unwrap_err().code(),
+        Code::AlreadyExists
+    );
+    let token = EnrollToken::parse(&r.enrollment).unwrap();
+    assert_eq!(token.id, r.token_id);
+    assert_eq!(token.hub_pin, *hub.pin());
+
+    // A second token, cancelled: listed, then gone.
+    let spare = c
+        .issue_token(issue("spare", 60))
+        .await
+        .unwrap()
+        .into_inner();
+    let list = c
+        .list_enrollments(ListEnrollmentsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(list.tokens.len(), 2);
+    assert!(
+        !format!("{list:?}").contains(&r.enrollment),
+        "a listing leaked a secret"
+    );
+    let gone = c
+        .cancel_token(CancelTokenRequest {
+            token_id: spare.token_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(gone.was_outstanding);
+
+    // Enroll on the target.
+    let ak = NodeKey::generate().unwrap();
+    let id = ak.pin().agent_id();
+    let a = Agent::enrolling(token, &ak, "v-test".into()).unwrap();
+    a.enroll(&CancellationToken::new()).await.unwrap();
+    let list = c
+        .list_enrollments(ListEnrollmentsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let e = &list.agents[0];
+    assert_eq!(
+        (e.agent_id.as_str(), e.state),
+        (id.as_str(), AgentState::Pending.into())
+    );
+    assert!(list.tokens.is_empty());
+
+    // Approve: bad fingerprint text, wrong fingerprint, unknown agent.
+    let approve = |pin: String, agent_id: &str| ApproveRequest {
+        agent_id: agent_id.into(),
+        pin,
+    };
+    for (req, code) in [
+        (approve("nope".into(), &id), Code::InvalidArgument),
+        (
+            approve(NodeKey::generate().unwrap().pin().to_string(), &id),
+            Code::FailedPrecondition,
+        ),
+        (approve(ak.pin().to_string(), "nobody"), Code::NotFound),
+    ] {
+        assert_eq!(c.approve(req).await.unwrap_err().code(), code);
+    }
+    let ok = c
+        .approve(approve(ak.pin().to_string(), &id))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ok.agent.unwrap().state, AgentState::Active as i32);
+
+    // Session, then revoke over the API: the agent stops for good.
+    let agent = Agent::new(
+        hub.advertised().unwrap().to_string(),
+        hub.pin().clone(),
+        &ak,
+        "v-test".into(),
+    )
+    .unwrap();
+    let run = tokio::spawn(async move { agent.run(CancellationToken::new()).await });
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while hub.session(&id).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no session after approve"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let list = c
+        .list_enrollments(ListEnrollmentsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(list.agents[0].connected);
+
+    let r = c
+        .revoke(RevokeRequest {
+            agent_id: id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(r.was_connected);
+    assert_eq!(r.agent.unwrap().state, AgentState::Revoked as i32);
+    assert_eq!(
+        tokio::time::timeout(WAIT, run).await.unwrap().unwrap(),
+        Stopped::Revoked
+    );
+    let again = c.revoke(RevokeRequest { agent_id: id }).await.unwrap_err();
+    assert_eq!(again.code(), Code::FailedPrecondition);
+    cancel.cancel();
 }

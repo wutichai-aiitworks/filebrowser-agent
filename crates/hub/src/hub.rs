@@ -5,11 +5,16 @@
 //!   1. source address in `allow` (the WireGuard/VPN subnet), before any
 //!      TLS byte is read;
 //!   2. a free handshake slot (bounded, so floods can't pile up);
-//!   3. TLS 1.3 with a mandatory client certificate whose key is enrolled,
-//!      and proof of possession of that key (fbagent-core `tls`);
-//!   4. ALPN `fbagent/1` and exactly one peer certificate;
-//!   5. enrollment re-checked (it may have changed during the handshake);
-//!   6. `Hello`: protocol version, and the self-reported agent ID must equal
+//!   3. TLS 1.3 with a mandatory client certificate, and proof of
+//!      possession of its key (fbagent-core `tls`). The key must be active,
+//!      or unknown while a token is outstanding ([`Registry::admits`]);
+//!      with no token outstanding, strangers fail right here, as in P0;
+//!   4. ALPN and exactly one peer certificate. `fbagent/1` needs an
+//!      **active** key (re-checked now: it may have changed during the
+//!      handshake). `fbagent-enroll/1` needs an **unknown** key and yields
+//!      no session: the hub asks for the token, records the agent as
+//!      pending (or refuses), tells the agent, and closes;
+//!   5. `Hello`: protocol version, and the self-reported agent ID must equal
 //!      the ID derived from the TLS key. Self-reported facts are never trusted.
 //!
 //! The hub never serves RPCs to agents: it is the HTTP/2 *client* on the
@@ -21,9 +26,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fbagent_core::enroll::EnrollToken;
 use fbagent_core::identity::{IdentityError, NodeKey, Pin};
 use fbagent_core::limits::{HANDSHAKE_TIMEOUT, MAX_MSG_BYTES, PROTOCOL_VERSION};
-use fbagent_core::tls::{self, ALPN, Authorizer};
+use fbagent_core::tls::{self, ALPN, Authorizer, ENROLL_ALPN};
 use ipnet::IpNet;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -33,7 +39,11 @@ use tonic::codegen::http::Uri;
 
 use crate::h2::{self, H2Channel};
 use crate::pb::agent::agent_client::AgentClient;
-use crate::pb::agent::{HeartbeatRequest, HelloRequest, HelloResponse};
+use crate::pb::agent::{
+    EnrollRequest, EnrollResultRequest, HeartbeatRequest, HelloRequest, HelloResponse,
+    RevokeRequest,
+};
+use crate::registry::{AgentRecord, Redeem, Registry, RegistryError};
 
 /// Default bound on concurrent in-flight handshakes.
 pub const DEFAULT_MAX_HANDSHAKES: usize = 32;
@@ -44,13 +54,15 @@ pub const MIN_HEARTBEAT: Duration = Duration::from_secs(1);
 pub const MAX_HEARTBEAT: Duration = Duration::from_secs(60);
 /// A session whose heartbeat is silent for this many intervals is closed.
 pub const HEARTBEAT_MISSES: u32 = 3;
+/// Bound on each enrollment RPC and on telling an agent it was revoked.
+pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configures a [`Hub`].
 pub struct HubConfig {
     /// The hub's own identity. Agents pin its SPKI.
     pub key: NodeKey,
-    /// Whether an agent key is enrolled and active.
-    pub authorize: Authorizer,
+    /// Enrollment state: which keys are active, which tokens outstanding.
+    pub registry: Arc<Registry>,
     /// Source prefixes that may connect (the WireGuard/VPN subnet). Empty,
     /// or a /0 prefix, is refused: there is no allow-all.
     pub allow: Vec<IpNet>,
@@ -78,12 +90,18 @@ pub enum HubError {
     Io(#[from] std::io::Error),
     #[error("{0} timed out")]
     Timeout(&'static str),
-    #[error("agent did not negotiate ALPN fbagent/1")]
+    #[error("agent did not negotiate a known ALPN")]
     Alpn,
     #[error("agent must present exactly one certificate")]
     PeerCert,
-    #[error("agent {0} is not enrolled")]
+    #[error("agent {0} is not active (unknown, pending approval or revoked)")]
     NotEnrolled(Pin),
+    #[error("enrollment by {0}: {1}")]
+    Enroll(String, String),
+    #[error("the agent listener is not serving yet")]
+    NotServing,
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
     #[error("http/2: {0}")]
     Http(#[from] hyper::Error),
     #[error("hello: {0}")]
@@ -144,8 +162,10 @@ impl Session {
 /// Accepts agent connections; create with [`Hub::new`].
 pub struct Hub {
     acceptor: TlsAcceptor,
-    authorize: Authorizer,
+    registry: Arc<Registry>,
     allow: Vec<IpNet>,
+    /// The address agents dial, recorded by `serve`; goes into tokens.
+    advertise: Mutex<Option<SocketAddr>>,
     heartbeat: Option<Duration>,
     pin: Pin,
     handshakes: Arc<Semaphore>,
@@ -163,7 +183,9 @@ impl Hub {
             return Err(HubError::AllowAll(*n));
         }
         let (cert, der) = cfg.key.tls_identity()?;
-        let tls = tls::server_config(cert, der, cfg.authorize.clone())?;
+        let gate = cfg.registry.clone();
+        let authorize: Authorizer = Arc::new(move |p: &Pin| gate.admits(p));
+        let tls = tls::server_config(cert, der, authorize)?;
         let max = if cfg.max_handshakes == 0 {
             DEFAULT_MAX_HANDSHAKES
         } else {
@@ -171,8 +193,9 @@ impl Hub {
         };
         Ok(Arc::new(Self {
             acceptor: TlsAcceptor::from(Arc::new(tls)),
-            authorize: cfg.authorize,
+            registry: cfg.registry,
             allow: cfg.allow,
+            advertise: Mutex::new(None),
             heartbeat: cfg.heartbeat.map(|d| d.clamp(MIN_HEARTBEAT, MAX_HEARTBEAT)),
             pin: cfg.key.pin(),
             handshakes: Arc::new(Semaphore::new(max)),
@@ -186,11 +209,20 @@ impl Hub {
         &self.pin
     }
 
+    /// The enrollment registry.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
     /// Accepts connections on `ln` until [`Hub::close`].
     pub async fn serve(self: &Arc<Self>, ln: TcpListener) -> Result<(), HubError> {
         if self.shutdown.is_cancelled() {
             return Err(HubError::Closed);
         }
+        *self
+            .advertise
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(ln.local_addr()?);
         loop {
             let (tcp, remote) = tokio::select! {
                 () = self.shutdown.cancelled() => return Ok(()),
@@ -217,7 +249,8 @@ impl Hub {
                 let res = hub.open(tcp, remote).await;
                 drop(permit);
                 match res {
-                    Ok(s) => hub.register(s),
+                    Ok(Some(s)) => hub.register(s),
+                    Ok(None) => {} // an enrollment; already logged
                     Err(e) => {
                         tracing::warn!(remote = %remote, error = %e, "agent session refused");
                     }
@@ -234,21 +267,28 @@ impl Hub {
         self.allow.iter().any(|n| n.contains(&ip))
     }
 
-    /// Turns an accepted TCP connection into a verified session.
-    async fn open(&self, tcp: TcpStream, remote: SocketAddr) -> Result<Arc<Session>, HubError> {
+    /// Turns an accepted TCP connection into a verified session, or runs
+    /// an enrollment on it (`Ok(None)`).
+    async fn open(
+        &self,
+        tcp: TcpStream,
+        remote: SocketAddr,
+    ) -> Result<Option<Arc<Session>>, HubError> {
         tcp.set_nodelay(true)?;
         let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(tcp))
             .await
             .map_err(|_| HubError::Timeout("tls handshake"))??;
         let conn = stream.get_ref().1;
-        if conn.alpn_protocol() != Some(ALPN) {
-            return Err(HubError::Alpn);
-        }
+        let enrolling = match conn.alpn_protocol() {
+            Some(ALPN) => false,
+            Some(ENROLL_ALPN) => true,
+            _ => return Err(HubError::Alpn),
+        };
         let pin = match conn.peer_certificates() {
             Some([cert]) => tls::peer_pin(cert)?,
             _ => return Err(HubError::PeerCert),
         };
-        if !(self.authorize)(&pin) {
+        if !enrolling && !self.registry.is_active(&pin) {
             return Err(HubError::NotEnrolled(pin));
         }
         let id = pin.agent_id();
@@ -287,7 +327,12 @@ impl Hub {
                 return Err(e);
             }
         };
-        Ok(Arc::new(Session {
+        if enrolling {
+            let res = self.enroll(&mut client, &pin, &hello, remote).await;
+            close.cancel();
+            return res.map(|()| None);
+        }
+        Ok(Some(Arc::new(Session {
             agent_id: id,
             pin,
             remote,
@@ -297,9 +342,57 @@ impl Hub {
             close,
             gone,
             last_heartbeat_ms: AtomicI64::new(0),
-        }))
+        })))
     }
 
+    /// The enrollment exchange on an `fbagent-enroll/1` connection: get the
+    /// token, check and burn it, tell the agent. Never yields a session.
+    async fn enroll(
+        &self,
+        client: &mut AgentClient<H2Channel>,
+        pin: &Pin,
+        hello: &HelloResponse,
+        remote: SocketAddr,
+    ) -> Result<(), HubError> {
+        let id = pin.agent_id();
+        let presented = tokio::time::timeout(RPC_TIMEOUT, client.enroll(EnrollRequest {}))
+            .await
+            .map_err(|_| HubError::Timeout("enroll"))??
+            .into_inner();
+        let outcome = self.registry.redeem(&Redeem {
+            token_id: &presented.token_id,
+            secret: &presented.secret,
+            pin,
+            reported_host: &hello.hostname,
+            remote,
+        });
+        let result = match &outcome {
+            Ok(_) => EnrollResultRequest {
+                accepted: true,
+                agent_id: id.clone(),
+                reason: String::new(),
+            },
+            Err(why) => EnrollResultRequest {
+                accepted: false,
+                agent_id: id.clone(),
+                reason: why.to_string(),
+            },
+        };
+        let told = tokio::time::timeout(RPC_TIMEOUT, client.enroll_result(result)).await;
+        match outcome {
+            Ok(rec) => {
+                tracing::warn!(
+                    agent = %id, name = %rec.name, remote = %remote, host = %rec.reported_host,
+                    pin = %pin, token = %presented.token_id, "agent enrolled; pending approval"
+                );
+                if !matches!(told, Ok(Ok(_))) {
+                    tracing::warn!(agent = %id, "agent was not told it is pending");
+                }
+                Ok(())
+            }
+            Err(why) => Err(HubError::Enroll(id, why.to_string())),
+        }
+    }
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<Session>>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -315,6 +408,13 @@ impl Hub {
             }
             live.insert(s.agent_id.clone(), s.clone())
         };
+        // Checked after the insert: revoke() updates the registry first and
+        // then closes the live session, so one of the two always sees the
+        // other and a revoked agent can't keep a session it raced into.
+        if !self.registry.is_active(&s.pin) {
+            tracing::warn!(agent = %s.agent_id, "agent revoked during handshake; closing");
+            s.close();
+        }
         if let Some(old) = old {
             tracing::warn!(agent = %s.agent_id, "agent reconnected; closing previous session");
             old.close();
@@ -358,6 +458,62 @@ impl Hub {
     /// Closes `agent_id`'s session; reports whether there was one.
     pub fn disconnect(&self, agent_id: &str) -> bool {
         self.session(agent_id).inspect(|s| s.close()).is_some()
+    }
+
+    /// The listener address agents dial, once `serve` is running.
+    pub fn advertised(&self) -> Option<SocketAddr> {
+        *self
+            .advertise
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Issues a one-time token and returns it with its enrollment string.
+    /// Needs `serve` to be running, since the string carries its address.
+    pub fn issue_token(
+        &self,
+        name: &str,
+        expected_host: &str,
+        ttl: Duration,
+    ) -> Result<(EnrollToken, i64), HubError> {
+        let addr = self.advertised().ok_or(HubError::NotServing)?;
+        let issued = self.registry.issue(name, expected_host, ttl)?;
+        tracing::warn!(token = %issued.id, name, expected_host, "enrollment token issued");
+        let token = EnrollToken::new(
+            issued.id,
+            *issued.secret,
+            self.pin.clone(),
+            addr.to_string(),
+        );
+        Ok((token, issued.expires_unix_ms))
+    }
+
+    /// Activates a pending agent; `pin` is the compared fingerprint.
+    pub fn approve(&self, agent_id: &str, pin: &Pin) -> Result<AgentRecord, HubError> {
+        let rec = self.registry.approve(agent_id, pin)?;
+        tracing::warn!(agent = %agent_id, name = %rec.name, "agent approved");
+        Ok(rec)
+    }
+
+    /// Revokes an agent: its key is refused from now on, and a live
+    /// session is told `Revoke` (so the agent deletes its key) and closed.
+    /// Reports whether it was connected.
+    pub async fn revoke(&self, agent_id: &str) -> Result<(AgentRecord, bool), HubError> {
+        let rec = self.registry.revoke(agent_id)?;
+        tracing::warn!(agent = %agent_id, name = %rec.name, "agent revoked");
+        let Some(s) = self.session(agent_id) else {
+            return Ok((rec, false));
+        };
+        let mut c = s.client();
+        match tokio::time::timeout(RPC_TIMEOUT, c.revoke(RevokeRequest {})).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(status)) => {
+                tracing::warn!(agent = %agent_id, %status, "revoke not acknowledged")
+            }
+            Err(_) => tracing::warn!(agent = %agent_id, "revoke not acknowledged in time"),
+        }
+        s.close();
+        Ok((rec, true))
     }
 
     /// Stops every `serve` loop and ends every session. Idempotent.
@@ -423,7 +579,7 @@ mod tests {
     fn hub(allow: &[&str]) -> Result<Arc<Hub>, HubError> {
         Hub::new(HubConfig {
             key: NodeKey::generate().unwrap(),
-            authorize: Arc::new(|_: &Pin| false),
+            registry: Arc::new(Registry::memory()),
             allow: allow.iter().map(|s| s.parse().unwrap()).collect(),
             max_handshakes: 0,
             heartbeat: Some(Duration::ZERO),
@@ -437,6 +593,10 @@ mod tests {
         assert!(matches!(hub(&["::/0"]), Err(HubError::AllowAll(_))));
         let h = hub(&["10.8.0.0/24"]).unwrap();
         assert_eq!(h.heartbeat, Some(MIN_HEARTBEAT), "heartbeat is clamped");
+        assert!(matches!(
+            h.issue_token("a", "", Duration::from_secs(60)),
+            Err(HubError::NotServing)
+        ));
     }
 
     #[test]

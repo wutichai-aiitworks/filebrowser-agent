@@ -1,0 +1,39 @@
+# /etc/systemd/system/fbhub.service — runs next to filebrowser on the CP host.
+# Setup: fbhub keygen (as fbhub); groupadd fbhub-ctl; usermod -aG fbhub-ctl <filebrowser user>
+[Unit]
+Description=fbhub (filebrowser-agent control-plane hub)
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+Before=filebrowser.service
+
+[Service]
+User=fbhub
+Group=fbhub-ctl
+ExecStart=/usr/local/bin/fbhub run --config /etc/fbhub/hub.toml
+Restart=on-failure
+RestartSec=2
+
+# /var/lib/fbhub: hub.key + state.json (0700). /run/fbhub: control socket
+# directory, group fbhub-ctl may enter but not write (0750).
+StateDirectory=fbhub
+StateDirectoryMode=0700
+RuntimeDirectory=fbhub
+RuntimeDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

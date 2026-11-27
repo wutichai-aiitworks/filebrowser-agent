@@ -22,14 +22,20 @@ use tokio_util::sync::CancellationToken;
 use tonic::codegen::http::Uri;
 use tonic::{Request, Response, Status};
 
+use fbagent_core::identity::Pin;
+
 use crate::h2::{self, H2Channel};
-use crate::hub::Hub;
+use crate::hub::{Hub, HubError};
 use crate::pb::hub::hub_client::HubClient;
 use crate::pb::hub::hub_server::{Hub as HubApi, HubServer};
 use crate::pb::hub::{
-    AgentInfo, DisconnectRequest, DisconnectResponse, ListAgentsRequest, ListAgentsResponse,
-    StatusRequest, StatusResponse,
+    AgentInfo, AgentState as PbState, ApproveRequest, ApproveResponse, CancelTokenRequest,
+    CancelTokenResponse, DisconnectRequest, DisconnectResponse, Enrollment, IssueTokenRequest,
+    IssueTokenResponse, ListAgentsRequest, ListAgentsResponse, ListEnrollmentsRequest,
+    ListEnrollmentsResponse, RevokeRequest, RevokeResponse, StatusRequest, StatusResponse,
+    TokenInfo,
 };
+use crate::registry::{AgentRecord, AgentState, MAX_TOKEN_TTL, RegistryError};
 
 /// Where and to whom the control API is served.
 #[derive(Debug, Clone)]
@@ -161,6 +167,58 @@ struct ControlService {
     hub: Arc<Hub>,
 }
 
+/// Maps hub errors to gRPC codes filebrowser can act on.
+fn status(e: HubError) -> Status {
+    match &e {
+        HubError::Registry(r) => match r {
+            RegistryError::Name | RegistryError::Host | RegistryError::Ttl => {
+                Status::invalid_argument(e.to_string())
+            }
+            RegistryError::NameTaken(_) => Status::already_exists(e.to_string()),
+            RegistryError::TooManyTokens | RegistryError::TooManyAgents => {
+                Status::resource_exhausted(e.to_string())
+            }
+            RegistryError::UnknownAgent(_) => Status::not_found(e.to_string()),
+            RegistryError::NotPending(..)
+            | RegistryError::AlreadyRevoked(_)
+            | RegistryError::WrongPin(_) => Status::failed_precondition(e.to_string()),
+            _ => {
+                tracing::error!(error = %e, "registry failure");
+                Status::internal("registry failure; see the fbhub log")
+            }
+        },
+        HubError::NotServing => Status::unavailable(e.to_string()),
+        _ => Status::internal(e.to_string()),
+    }
+}
+
+fn pb_state(s: AgentState) -> i32 {
+    match s {
+        AgentState::Pending => PbState::Pending,
+        AgentState::Active => PbState::Active,
+        AgentState::Revoked => PbState::Revoked,
+    }
+    .into()
+}
+
+impl ControlService {
+    fn enrollment(&self, a: AgentRecord) -> Enrollment {
+        Enrollment {
+            connected: self.hub.session(&a.agent_id).is_some(),
+            agent_id: a.agent_id,
+            pin: a.pin,
+            name: a.name,
+            state: pb_state(a.state),
+            expected_host: a.expected_host,
+            reported_host: a.reported_host,
+            enrolled_from: a.enrolled_from,
+            created_unix_ms: a.created_unix_ms,
+            approved_unix_ms: a.approved_unix_ms,
+            revoked_unix_ms: a.revoked_unix_ms,
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl HubApi for ControlService {
     async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
@@ -202,5 +260,91 @@ impl HubApi for ControlService {
         let was_connected = self.hub.disconnect(id);
         tracing::info!(agent = %id, was_connected, "disconnect requested over control API");
         Ok(Response::new(DisconnectResponse { was_connected }))
+    }
+
+    async fn issue_token(
+        &self,
+        req: Request<IssueTokenRequest>,
+    ) -> Result<Response<IssueTokenResponse>, Status> {
+        let r = req.into_inner();
+        let ttl = match r.ttl_secs {
+            0 => MAX_TOKEN_TTL,
+            s => Duration::from_secs(u64::from(s)),
+        };
+        let (token, expires_unix_ms) = self
+            .hub
+            .issue_token(&r.name, &r.expected_host, ttl)
+            .map_err(status)?;
+        Ok(Response::new(IssueTokenResponse {
+            token_id: token.id.clone(),
+            enrollment: token.to_string(),
+            expires_unix_ms,
+        }))
+    }
+
+    async fn cancel_token(
+        &self,
+        req: Request<CancelTokenRequest>,
+    ) -> Result<Response<CancelTokenResponse>, Status> {
+        let id = &req.get_ref().token_id;
+        let was_outstanding = self
+            .hub
+            .registry()
+            .cancel(id)
+            .map_err(|e| status(e.into()))?;
+        tracing::warn!(token = %id, was_outstanding, "enrollment token cancelled");
+        Ok(Response::new(CancelTokenResponse { was_outstanding }))
+    }
+
+    async fn list_enrollments(
+        &self,
+        _: Request<ListEnrollmentsRequest>,
+    ) -> Result<Response<ListEnrollmentsResponse>, Status> {
+        let reg = self.hub.registry();
+        let agents = reg
+            .agents()
+            .into_iter()
+            .map(|a| self.enrollment(a))
+            .collect();
+        let tokens = reg
+            .tokens()
+            .into_iter()
+            .map(|t| TokenInfo {
+                token_id: t.id,
+                name: t.name,
+                expected_host: t.expected_host,
+                issued_unix_ms: t.issued_unix_ms,
+                expires_unix_ms: t.expires_unix_ms,
+            })
+            .collect();
+        Ok(Response::new(ListEnrollmentsResponse { agents, tokens }))
+    }
+
+    async fn approve(
+        &self,
+        req: Request<ApproveRequest>,
+    ) -> Result<Response<ApproveResponse>, Status> {
+        let r = req.into_inner();
+        let pin = Pin::parse(r.pin.trim())
+            .map_err(|_| Status::invalid_argument("pin must be a sha256:… fingerprint"))?;
+        let rec = self.hub.approve(&r.agent_id, &pin).map_err(status)?;
+        Ok(Response::new(ApproveResponse {
+            agent: Some(self.enrollment(rec)),
+        }))
+    }
+
+    async fn revoke(
+        &self,
+        req: Request<RevokeRequest>,
+    ) -> Result<Response<RevokeResponse>, Status> {
+        let (rec, was_connected) = self
+            .hub
+            .revoke(&req.get_ref().agent_id)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(RevokeResponse {
+            agent: Some(self.enrollment(rec)),
+            was_connected,
+        }))
     }
 }
