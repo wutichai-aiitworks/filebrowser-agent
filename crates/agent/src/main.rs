@@ -212,9 +212,10 @@ fn enroll(token: &str, key_path: &Path, config: &Path, out: &mut dyn Write) -> R
     writeln!(
         out,
         "wrote {}\n\n\
-         PENDING: in filebrowser, compare the fingerprint above with the one shown\n\
-         for this agent, and approve it only if they match. Then start the agent\n\
-         (systemctl enable --now filebrowser-agent).",
+         PENDING approval. In filebrowser (Settings > Agents), paste the fingerprint\n\
+         above into this agent's card and approve it; filebrowser does not show it,\n\
+         so the paste proves this host enrolled. (CLI: fbhub approve ID FINGERPRINT.)\n\
+         Then start the agent: systemctl enable --now filebrowser-agent",
         config.display()
     )?;
     Ok(())
