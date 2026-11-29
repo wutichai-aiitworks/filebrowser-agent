@@ -60,6 +60,22 @@ service Hub {
   // SHA-256 fbhub has already verified; a mismatch ends the stream with
   // DATA_LOSS instead.
   rpc Open(OpenFileRequest) returns (stream OpenChunk);
+
+  // --- P3: writes, forwarded to one agent; only on "rw" roots -------------
+  // No delete exists in v1. fbhub re-checks the agent's reported policy
+  // (read-only roots, chmod, max_file_bytes) before forwarding; the agent
+  // enforces its own policy regardless. Refusals add ALREADY_EXISTS and
+  // OUT_OF_RANGE (too large).
+
+  // Put: `header` (with agent_id), `data` chunks of at most 256 KiB, then
+  // `trailer` with the byte count and SHA-256. fbhub recomputes both and
+  // forwards the trailer only if they match (DATA_LOSS otherwise), so the
+  // agent discards the upload.
+  rpc Put(stream PutFileMsg) returns (FileInfo);
+  rpc CreateExcl(FileRequest) returns (FileInfo);
+  rpc MkdirAll(FileRequest) returns (FileInfo);
+  rpc Rename(RenameFileRequest) returns (FileInfo);
+  rpc Chmod(ChmodFileRequest) returns (FileInfo);
 }
 
 message StatusRequest {}
@@ -101,6 +117,8 @@ message RootInfo {
   string name = 1;
   string path = 2;
   string mode = 3;
+  bool chmod = 4;
+  uint64 max_file_bytes = 5;
 }
 
 message ListAgentsResponse {
@@ -249,4 +267,39 @@ message OpenChunk {
 message OpenTrailer {
   uint64 bytes = 1;
   bytes sha256 = 2;
+}
+
+message PutFileHeader {
+  string agent_id = 1;
+  string path = 2;
+  bool replace = 3;
+  // 0 means the root's max_file_bytes.
+  uint64 limit = 4;
+  int64 mtime_unix_ms = 5;
+}
+
+message PutFileTrailer {
+  uint64 bytes = 1;
+  bytes sha256 = 2;
+}
+
+message PutFileMsg {
+  oneof part {
+    PutFileHeader header = 1;
+    bytes data = 2;
+    PutFileTrailer trailer = 3;
+  }
+}
+
+message RenameFileRequest {
+  string agent_id = 1;
+  string from = 2;
+  string to = 3;
+  bool replace = 4;
+}
+
+message ChmodFileRequest {
+  string agent_id = 1;
+  string path = 2;
+  uint32 mode = 3;
 }

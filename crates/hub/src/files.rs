@@ -67,7 +67,7 @@ impl Caller {
     }
 
     /// Wraps `msg` for the agent, carrying the audit metadata along.
-    fn request<T>(&self, msg: T, timeout: Duration) -> Request<T> {
+    pub(crate) fn request<T>(&self, msg: T, timeout: Duration) -> Request<T> {
         let mut r = Request::new(msg);
         r.set_timeout(timeout);
         for (k, v) in [("x-fb-user", &self.user), ("x-fb-req", &self.req)] {
@@ -78,7 +78,7 @@ impl Caller {
         r
     }
 
-    fn audit(&self, agent: &str, op: &str, path: &str, result: &str, bytes: u64) {
+    pub(crate) fn audit(&self, agent: &str, op: &str, path: &str, result: &str, bytes: u64) {
         tracing::info!(
             target: "agent-op", agent, op, path, user = %self.user, req = %self.req,
             result, n = bytes, "file operation"
@@ -95,7 +95,7 @@ fn sanitize(s: &str) -> String {
 }
 
 /// What filebrowser sees when the agent refused or failed.
-fn relay(agent: &str, st: &Status) -> Status {
+pub(crate) fn relay(agent: &str, st: &Status) -> Status {
     let msg = sanitize(st.message());
     match st.code() {
         c @ (Code::NotFound
@@ -103,7 +103,10 @@ fn relay(agent: &str, st: &Status) -> Status {
         | Code::InvalidArgument
         | Code::FailedPrecondition
         | Code::ResourceExhausted
-        | Code::DeadlineExceeded) => Status::new(c, format!("agent: {msg}")),
+        | Code::DeadlineExceeded
+        | Code::AlreadyExists
+        | Code::OutOfRange
+        | Code::DataLoss) => Status::new(c, format!("agent: {msg}")),
         Code::Unavailable | Code::Cancelled | Code::Unknown => {
             Status::unavailable(format!("agent {agent}: connection lost"))
         }
@@ -111,11 +114,11 @@ fn relay(agent: &str, st: &Status) -> Status {
     }
 }
 
-fn data_loss(why: &str) -> Status {
+pub(crate) fn data_loss(why: &str) -> Status {
     Status::data_loss(format!("agent answer rejected: {why}"))
 }
 
-fn code_name(c: Code) -> &'static str {
+pub(crate) fn code_name(c: Code) -> &'static str {
     match c {
         Code::Ok => "ok",
         Code::NotFound => "not_found",
@@ -126,6 +129,8 @@ fn code_name(c: Code) -> &'static str {
         Code::DeadlineExceeded => "timeout",
         Code::Unavailable => "unavailable",
         Code::DataLoss => "data_loss",
+        Code::AlreadyExists => "exists",
+        Code::OutOfRange => "too_large",
         Code::Cancelled => "cancelled",
         _ => "error",
     }
@@ -133,7 +138,7 @@ fn code_name(c: Code) -> &'static str {
 
 /// An agent `FileInfo`, checked. `name` is the name it must carry, or
 /// `None` for a listing entry (any [`valid_name`]).
-fn check_info(i: ap::FileInfo, name: Option<&str>) -> Result<hp::FileInfo, Status> {
+pub(crate) fn check_info(i: ap::FileInfo, name: Option<&str>) -> Result<hp::FileInfo, Status> {
     match name {
         Some(want) if i.name != want => return Err(data_loss("name does not match the request")),
         None if !valid_name(&i.name) => return Err(data_loss("invalid name")),
@@ -170,6 +175,8 @@ pub fn policy(p: Option<&ap::Policy>) -> Option<hp::Policy> {
                 name: cut(&r.name),
                 path: cut(&r.path),
                 mode: cut(&r.mode),
+                chmod: r.chmod,
+                max_file_bytes: r.max_file_bytes,
             })
             .collect(),
         max_streams: p.max_streams,
@@ -185,10 +192,10 @@ pub struct Files {
 }
 
 /// A validated request: the session and the parsed path's name.
-struct Target {
-    session: Arc<Session>,
-    name: String,
-    root: Option<String>,
+pub(crate) struct Target {
+    pub(crate) session: Arc<Session>,
+    pub(crate) name: String,
+    pub(crate) root: Option<String>,
 }
 
 impl Files {
@@ -196,7 +203,7 @@ impl Files {
         Self { hub }
     }
 
-    fn target(&self, agent_id: &str, p: &str) -> Result<Target, Status> {
+    pub(crate) fn target(&self, agent_id: &str, p: &str) -> Result<Target, Status> {
         let ok_id = agent_id.len() == 26
             && agent_id
                 .bytes()
@@ -580,7 +587,8 @@ mod tests {
             relay("a", &Status::cancelled("x")).code(),
             Code::Unavailable
         );
-        assert_eq!(relay("a", &Status::data_loss("x")).code(), Code::Internal);
+        assert_eq!(relay("a", &Status::data_loss("x")).code(), Code::DataLoss);
+        assert_eq!(relay("a", &Status::aborted("x")).code(), Code::Internal);
     }
 
     #[test]
@@ -639,7 +647,8 @@ mod tests {
                 ap::RootInfo {
                     name: "r\n".into(),
                     path: "/p".into(),
-                    mode: "ro".into()
+                    mode: "ro".into(),
+                    ..Default::default()
                 };
                 100
             ],

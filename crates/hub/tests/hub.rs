@@ -508,6 +508,41 @@ impl apb::agent_server::Agent for Liar {
             msgs.into_iter().map(Ok).collect::<Vec<_>>(),
         )))
     }
+
+    async fn put(
+        &self,
+        _: Request<tonic::Streaming<apb::PutMsg>>,
+    ) -> Result<Response<apb::FileInfo>, Status> {
+        Err(Status::unimplemented("no"))
+    }
+
+    async fn create_excl(
+        &self,
+        _: Request<apb::PathRequest>,
+    ) -> Result<Response<apb::FileInfo>, Status> {
+        Err(Status::unimplemented("no"))
+    }
+
+    async fn mkdir_all(
+        &self,
+        _: Request<apb::PathRequest>,
+    ) -> Result<Response<apb::FileInfo>, Status> {
+        Err(Status::unimplemented("no"))
+    }
+
+    async fn rename(
+        &self,
+        _: Request<apb::RenameRequest>,
+    ) -> Result<Response<apb::FileInfo>, Status> {
+        Err(Status::unimplemented("no"))
+    }
+
+    async fn chmod(
+        &self,
+        _: Request<apb::ChmodRequest>,
+    ) -> Result<Response<apb::FileInfo>, Status> {
+        Err(Status::unimplemented("no"))
+    }
 }
 
 /// Serves `liar` as an enrolled agent; resolves when the hub drops it.

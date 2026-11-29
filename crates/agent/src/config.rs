@@ -83,7 +83,8 @@ pub enum Mode {
     /// Read only (the default).
     #[default]
     Ro,
-    /// Read and write. Must be explicit; P2 serves reads only regardless.
+    /// Read and write (Put, CreateExcl, MkdirAll, Rename). Must be
+    /// explicit. There is no delete.
     Rw,
 }
 
@@ -110,6 +111,19 @@ pub struct Root {
     /// root that contains the agent's own key or config.
     #[serde(default)]
     pub allow_dangerous_root: bool,
+    /// P3: allows Chmod (permission bits 0-0777) on an "rw" root.
+    #[serde(default)]
+    pub chmod: bool,
+    /// P3: cap on one uploaded file.
+    #[serde(default = "default_max_file_bytes")]
+    pub max_file_bytes: u64,
+}
+
+/// Default cap on one uploaded file: 2 GiB.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 2 << 30;
+
+fn default_max_file_bytes() -> u64 {
+    DEFAULT_MAX_FILE_BYTES
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -201,27 +215,45 @@ impl Config {
     }
 }
 
+/// One root's own rules (names, paths, write options).
+fn check_root(r: &Root) -> Result<(), ConfigError> {
+    if !valid_root_name(&r.name) {
+        return Err(ConfigError::Roots(format!(
+            "name {:?} must be 1-64 of [A-Za-z0-9._-]",
+            r.name
+        )));
+    }
+    if r.max_file_bytes == 0 {
+        return Err(ConfigError::Roots(format!(
+            "{}: max_file_bytes must be at least 1",
+            r.name
+        )));
+    }
+    if r.chmod && r.mode != Mode::Rw {
+        return Err(ConfigError::Roots(format!(
+            "{}: chmod = true needs mode = \"rw\"",
+            r.name
+        )));
+    }
+    if !r.path.is_absolute() {
+        return Err(ConfigError::Roots(format!(
+            "{}: path must be absolute",
+            r.name
+        )));
+    }
+    Ok(())
+}
+
 fn policy(roots: Vec<Root>, l: &RawLimits, deny_globs: Vec<String>) -> Result<Policy, ConfigError> {
     if roots.len() > MAX_ROOTS {
         return Err(ConfigError::Roots(format!("at most {MAX_ROOTS}")));
     }
     let mut names = std::collections::HashSet::new();
     for r in &roots {
-        if !valid_root_name(&r.name) {
-            return Err(ConfigError::Roots(format!(
-                "name {:?} must be 1-64 of [A-Za-z0-9._-]",
-                r.name
-            )));
-        }
+        check_root(r)?;
         if !names.insert(r.name.as_str()) {
             return Err(ConfigError::Roots(format!(
                 "name {:?} is used twice",
-                r.name
-            )));
-        }
-        if !r.path.is_absolute() {
-            return Err(ConfigError::Roots(format!(
-                "{}: path must be absolute",
                 r.name
             )));
         }
@@ -350,6 +382,19 @@ mod tests {
             ("limits typo", doc(&pin, "") + "[limits]\nmax_stream = 2\n"),
             ("bad glob", doc(&pin, "") + "[deny]\nglobs = [\"a[\"]\n"),
             ("deny typo", doc(&pin, "") + "[deny]\nglob = []\n"),
+            (
+                "chmod on ro",
+                doc(&pin, "") + "[[roots]]\nname = \"a\"\npath = \"/a\"\nchmod = true\n",
+            ),
+            (
+                "zero max",
+                doc(&pin, "")
+                    + "[[roots]]\nname = \"a\"\npath = \"/a\"\nmode = \"rw\"\nmax_file_bytes = 0\n",
+            ),
+            (
+                "delete is not a setting",
+                doc(&pin, "") + "[[roots]]\nname = \"a\"\npath = \"/a\"\ndelete = true\n",
+            ),
         ] {
             assert!(Config::parse(&text).is_err(), "{name} accepted");
         }

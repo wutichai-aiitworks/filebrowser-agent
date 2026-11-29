@@ -7,6 +7,7 @@ pub mod agent;
 pub mod config;
 pub mod files;
 pub mod service;
+pub mod write;
 
 pub use fbagent_core::{identity, limits, tls};
 

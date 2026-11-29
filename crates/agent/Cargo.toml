@@ -18,6 +18,7 @@ gethostname.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util.workspace = true
 prost.workspace = true
+rustix.workspace = true
 rustls.workspace = true
 serde.workspace = true
 thiserror.workspace = true

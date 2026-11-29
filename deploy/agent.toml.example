@@ -19,11 +19,17 @@ pin = "sha256:REPLACE_WITH_HUB_PIN"
 [[roots]]
 name = "logs"                 # [A-Za-z0-9._-], at most 64
 path = "/var/log/app"         # absolute; resolved once at start
-mode = "ro"                   # the default; "rw" must be explicit (writes are P3)
+mode = "ro"                   # the default; "rw" must be explicit
 
+# A writable root (P3): Put, CreateExcl, MkdirAll and Rename. There is no
+# delete in v1; no setting enables one. Also list the path in the systemd
+# unit's ReadWritePaths=.
 # [[roots]]
 # name = "www"
 # path = "/srv/www"
+# mode = "rw"
+# chmod = false                # true allows permission bits 0-0777 only
+# max_file_bytes = 2147483648  # cap on one upload (default 2 GiB)
 
 [limits]                      # all optional; these are the defaults
 max_streams = 4               # concurrent file operations (1-7)

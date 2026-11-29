@@ -377,6 +377,8 @@ async fn file_access_over_the_control_api() {
                 path: root.clone(),
                 mode: Mode::Ro,
                 allow_dangerous_root: false,
+                chmod: false,
+                max_file_bytes: filebrowser_agent::config::DEFAULT_MAX_FILE_BYTES,
             }],
             limits: Limits::default(),
             deny_globs: vec!["**/*.pem".into()],
@@ -508,5 +510,213 @@ async fn file_access_over_the_control_api() {
         path: "/".into(),
     };
     assert_eq!(c.stat(other).await.unwrap_err().code(), Code::Unavailable);
+    cancel.cancel();
+}
+
+/// P3 end to end: writes through the control socket to a real agent with
+/// one "rw" and one "ro" root.
+#[tokio::test]
+async fn writes_over_the_control_api() {
+    use fbhub::pb::hub::{
+        ChmodFileRequest, FileRequest, PutFileHeader, PutFileMsg, PutFileTrailer,
+        RenameFileRequest, put_file_msg::Part,
+    };
+    use filebrowser_agent::config::{Limits, Mode, Policy, Root};
+    use filebrowser_agent::files::Files;
+
+    let data = tempfile::tempdir().unwrap();
+    let base = data.path().canonicalize().unwrap();
+    let (rw, ro) = (base.join("rw"), base.join("ro"));
+    std::fs::create_dir_all(&rw).unwrap();
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::write(rw.join("old.txt"), "old").unwrap();
+    let root = |name: &str, path: &std::path::Path, mode| Root {
+        name: name.into(),
+        path: path.to_path_buf(),
+        mode,
+        allow_dangerous_root: false,
+        chmod: false,
+        max_file_bytes: 64,
+    };
+    let files = Files::load(
+        &Policy {
+            roots: vec![root("rw", &rw, Mode::Rw), root("ro", &ro, Mode::Ro)],
+            limits: Limits::default(),
+            deny_globs: vec![],
+        },
+        &[],
+    )
+    .unwrap();
+
+    let ak = NodeKey::generate().unwrap();
+    let hub = hub(&[ak.pin()]);
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap().to_string();
+    let h = hub.clone();
+    tokio::spawn(async move { h.serve(ln).await });
+    let (_dir, sock, uid) = sock_dir();
+    let ctl = control::bind(ControlConfig {
+        socket: sock.clone(),
+        allow_uids: vec![uid],
+    })
+    .unwrap();
+    let cancel = CancellationToken::new();
+    tokio::spawn(ctl.serve(hub.clone(), cancel.clone()));
+    let a = Agent::new(addr, hub.pin().clone(), &ak, "v".into())
+        .unwrap()
+        .with_files(Arc::new(files));
+    let ac = cancel.clone();
+    tokio::spawn(async move { a.run(ac).await });
+    let id = ak.pin().agent_id();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while hub.session(&id).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut c = control::connect(&sock).await.unwrap();
+
+    let sha = |d: &[u8]| {
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, d)
+            .as_ref()
+            .to_vec()
+    };
+    let msgs = |path: &str, replace: bool, data: &[u8], trailer: Option<(u64, Vec<u8>)>| {
+        let mut v = vec![PutFileMsg {
+            part: Some(Part::Header(PutFileHeader {
+                agent_id: id.clone(),
+                path: path.into(),
+                replace,
+                limit: 0,
+                mtime_unix_ms: 0,
+            })),
+        }];
+        for ch in data.chunks(5) {
+            v.push(PutFileMsg {
+                part: Some(Part::Data(ch.to_vec())),
+            });
+        }
+        let (bytes, sha256) = trailer.unwrap_or((data.len() as u64, sha(data)));
+        v.push(PutFileMsg {
+            part: Some(Part::Trailer(PutFileTrailer { bytes, sha256 })),
+        });
+        tokio_stream::iter(v)
+    };
+
+    let info = c
+        .put(msgs("/rw/new.txt", false, b"hello agent", None))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((info.name.as_str(), info.size), ("new.txt", 11));
+    assert_eq!(std::fs::read(rw.join("new.txt")).unwrap(), b"hello agent");
+
+    let e = c
+        .put(msgs("/rw/old.txt", false, b"x", None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::AlreadyExists, "{e:?}");
+    c.put(msgs("/rw/old.txt", true, b"replaced", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(rw.join("old.txt")).unwrap(),
+        "replaced"
+    );
+
+    // fbhub recomputes the trailer: a mismatch never reaches the agent's commit.
+    let e = c
+        .put(msgs("/rw/bad.txt", false, b"abc", Some((3, vec![0; 32]))))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::DataLoss);
+    // fbhub refused it itself (the agent's own check would say "agent: …").
+    assert!(
+        e.message().contains("upload checksum mismatch") && !e.message().starts_with("agent:"),
+        "{}",
+        e.message()
+    );
+    let e = c
+        .put(msgs("/rw/big.txt", false, &[7u8; 65], None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::OutOfRange, "root max_file_bytes = 64");
+    let e = c
+        .put(msgs("/ro/x.txt", false, b"x", None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    let e = c
+        .put(msgs("/rw/../x", false, b"x", None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+    // Give the agent a moment to finish discarding, then: no trace.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut names: Vec<_> = std::fs::read_dir(&rw)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["new.txt", "old.txt"],
+        "failed uploads left files behind"
+    );
+    assert_eq!(std::fs::read_dir(&ro).unwrap().count(), 0);
+
+    let req = |p: &str| FileRequest {
+        agent_id: id.clone(),
+        path: p.into(),
+    };
+    let d = c.mkdir_all(req("/rw/a/b")).await.unwrap().into_inner();
+    assert_eq!(d.name, "b");
+    c.create_excl(req("/rw/a/b/e")).await.unwrap();
+    assert_eq!(
+        c.create_excl(req("/rw/a/b/e")).await.unwrap_err().code(),
+        Code::AlreadyExists
+    );
+    let ren = |from: &str, to: &str, replace| RenameFileRequest {
+        agent_id: id.clone(),
+        from: from.into(),
+        to: to.into(),
+        replace,
+    };
+    let i = c
+        .rename(ren("/rw/new.txt", "/rw/a/moved.txt", false))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(i.name, "moved.txt");
+    assert_eq!(
+        c.rename(ren("/rw/old.txt", "/rw/a/moved.txt", false))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::AlreadyExists
+    );
+    assert_eq!(
+        c.rename(ren("/rw/old.txt", "/ro/old.txt", false))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    let chmod = ChmodFileRequest {
+        agent_id: id.clone(),
+        path: "/rw/old.txt".into(),
+        mode: 0o600,
+    };
+    assert_eq!(
+        c.chmod(chmod).await.unwrap_err().code(),
+        Code::PermissionDenied,
+        "chmod not enabled"
+    );
+    assert_eq!(
+        c.mkdir_all(req("/ro/d")).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
     cancel.cancel();
 }

@@ -51,6 +51,28 @@ service Agent {
   // Open streams a regular file: one `info`, then `data` chunks of at most
   // 256 KiB, then a `trailer` with the byte count and SHA-256 of the data.
   rpc Open(OpenRequest) returns (stream OpenChunk);
+
+  // --- P3: writes, only on roots the local policy marks mode = "rw" -------
+  // There is no delete RPC in v1: no setting or message can remove a file.
+  // Every write runs on a parent directory opened beneath the root and
+  // names a single component inside it.
+
+  // Put streams one `header`, `data` chunks of at most 256 KiB, then a
+  // `trailer` with the byte count and SHA-256 of the data. The agent
+  // writes a temporary file beside the target, checks the trailer, syncs,
+  // and renames it into place: atomically, and without replacing an
+  // existing file unless `replace` (ALREADY_EXISTS otherwise). Anything
+  // short of a verified trailer leaves nothing behind.
+  rpc Put(stream PutMsg) returns (FileInfo);
+  // CreateExcl creates an empty file; ALREADY_EXISTS if the path exists.
+  rpc CreateExcl(PathRequest) returns (FileInfo);
+  // MkdirAll creates the directory and any missing parents.
+  rpc MkdirAll(PathRequest) returns (FileInfo);
+  // Rename moves within one root. Without `replace` an existing target is
+  // ALREADY_EXISTS; with it, only a regular file (or symlink) is replaced.
+  rpc Rename(RenameRequest) returns (FileInfo);
+  // Chmod sets permission bits 0-0777 on roots with `chmod = true`.
+  rpc Chmod(ChmodRequest) returns (FileInfo);
 }
 
 message HelloRequest {
@@ -86,8 +108,12 @@ message RootInfo {
   string name = 1;
   // The host directory, for the admin's information.
   string path = 2;
-  // "ro" or "rw". P2 serves reads only, whatever the mode.
+  // "ro" or "rw". Writes need "rw".
   string mode = 3;
+  // Chmod is allowed on this root.
+  bool chmod = 4;
+  // Cap on one Put.
+  uint64 max_file_bytes = 5;
 }
 
 message HeartbeatRequest {
@@ -181,4 +207,39 @@ message OpenTrailer {
   uint64 bytes = 1;
   // SHA-256 of exactly the data sent.
   bytes sha256 = 2;
+}
+
+message PutHeader {
+  string path = 1;
+  bool replace = 2;
+  // At most this many bytes; 0 means the root's max_file_bytes. The agent
+  // also enforces max_file_bytes whatever this says.
+  uint64 limit = 3;
+  // Modification time to set; 0 leaves "now".
+  int64 mtime_unix_ms = 4;
+}
+
+message PutTrailer {
+  uint64 bytes = 1;
+  bytes sha256 = 2;
+}
+
+message PutMsg {
+  oneof part {
+    PutHeader header = 1;
+    bytes data = 2;
+    PutTrailer trailer = 3;
+  }
+}
+
+message RenameRequest {
+  string from = 1;
+  string to = 2;
+  bool replace = 3;
+}
+
+message ChmodRequest {
+  string path = 1;
+  // 0-0777; anything above (setuid, setgid, sticky) is refused.
+  uint32 mode = 2;
 }

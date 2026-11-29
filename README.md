@@ -19,14 +19,16 @@ Everything in this repo is **Rust**. Design and threat model:
 filebrowser is Go, so it doesn't link Rust code. It talks to fbhub through
 a client generated from [`proto/hub/v1/hub.proto`](proto/hub/v1/hub.proto).
 
-**Status: P2 (read-only file access).** P0 delivered identity, mutual
+**Status: P3 (writes).** P0 delivered identity, mutual
 pinning, the reverse gRPC session, Hello, Heartbeat with liveness
 enforcement and the control API (`Status`, `ListAgents`, `Disconnect`). P1
 added one-time enrollment tokens, the pending → approve → revoke lifecycle
 and the persistent registry. P2 adds `Stat`, `Lstat`, `RealPath`, `ReadDir`
 and `Open` over a root-owned local policy (`[[roots]]`, `[limits]`,
-`[deny]`), forwarded by fbhub to exactly one agent. Writes are P3 (no
-delete in v1); Landlock and the systemd gate are P4.
+`[deny]`), forwarded by fbhub to exactly one agent. P3 adds `Put`,
+`CreateExcl`, `MkdirAll`, `Rename` and opt-in `Chmod` on roots marked
+`mode = "rw"`; there is no delete RPC in v1. Landlock and the systemd gate
+are P4.
 
 ### Agent lifecycle
 
@@ -132,6 +134,36 @@ key, deny globs through symlinks and dangerous roots. The hostile-agent
 tests (`crates/hub/tests/hub.rs`) cover bad names, wrong names, `RealPath`
 into another root, bad hashes, extra data, missing trailers, non-files,
 out-of-order and oversized chunks.
+
+## Writes (P3)
+
+Only roots the local policy marks `mode = "rw"` accept writes, and there is
+no delete RPC at all.
+
+- **Parent handle, single name.** Every write resolves the parent
+  directory inside the root (same resolver and deny checks as reads), opens
+  it as its own capability, and names one component inside it. A symlink
+  swapped into the path afterwards can't redirect the write.
+- **Atomic, verified uploads.** `Put` streams a header, ≤256 KiB chunks and
+  a trailer with the byte count and SHA-256. The agent writes
+  `.fbagent-put-<random>` (0600, exclusive) beside the target, checks the
+  trailer, sets the mode (the replaced file's, or 0644) and mtime, fsyncs,
+  and renames with `RENAME_NOREPLACE` (macOS `RENAME_EXCL`) unless
+  `replace`. Anything short of a verified trailer removes the temp file.
+  `max_file_bytes` per root caps one upload.
+- **fbhub re-checks the stream** (chunk sizes, the cap, the recomputed
+  trailer) and forwards the trailer only if it matches, so a corrupted
+  upload never commits. It also refuses writes to roots the agent reported
+  as read-only before any round trip.
+- **Rename** stays within one root and moves a symlink itself; with
+  `replace` it only replaces a file. **Chmod** needs `chmod = true` on the
+  root, takes 0-0777 only, and never acts through a link.
+- **systemd:** list every rw root in `ReadWritePaths=` (see the unit).
+
+The write suite (`crates/agent/tests/write.rs`) covers read-only roots,
+symlinked parents and targets pointing out, deny globs, size caps, bad
+trailers, abandoned uploads, no-replace races, rename and chmod rules, and
+a live parent-swap race; none may leave a trace inside or outside the root.
 
 ## Try it locally
 

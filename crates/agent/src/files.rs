@@ -86,11 +86,21 @@ pub enum FsError {
     NotDir,
     #[error("not a regular file")]
     NotFile,
+    #[error("already exists")]
+    Exists,
+    #[error("the file exceeds the size limit")]
+    TooLarge,
+    #[error("the upload does not match its trailer (byte count or SHA-256)")]
+    Integrity,
+    #[error("the upload ended before its trailer")]
+    Aborted,
+    #[error("{0}")]
+    Invalid(&'static str),
     #[error("i/o error on the agent")]
     Io(#[source] io::Error),
 }
 
-fn io_err(e: io::Error) -> FsError {
+pub(crate) fn io_err(e: io::Error) -> FsError {
     match e.kind() {
         io::ErrorKind::NotFound => FsError::NotFound,
         // Also cap-std's "a path led outside of the filesystem".
@@ -99,6 +109,8 @@ fn io_err(e: io::Error) -> FsError {
         }
         io::ErrorKind::NotADirectory => FsError::NotDir,
         io::ErrorKind::IsADirectory => FsError::NotFile,
+        io::ErrorKind::AlreadyExists => FsError::Exists,
+        io::ErrorKind::DirectoryNotEmpty => FsError::Exists,
         _ if e.raw_os_error() == Some(libc::ELOOP) => FsError::Denied("symbolic link not followed"),
         _ => FsError::Io(e),
     }
@@ -148,20 +160,22 @@ impl Pacer {
     }
 }
 
-struct Root {
-    name: String,
+pub(crate) struct Root {
+    pub(crate) name: String,
     shown: String,
-    mode: Mode,
-    dir: Dir,
+    pub(crate) mode: Mode,
+    pub(crate) chmod: bool,
+    pub(crate) max_file_bytes: u64,
+    pub(crate) dir: Dir,
 }
 
 /// A path resolved inside a root.
-struct Resolved<'a> {
-    root: &'a Root,
+pub(crate) struct Resolved<'a> {
+    pub(crate) root: &'a Root,
     /// Relative to the root, no symlinks; empty for the root itself.
-    canon: PathBuf,
+    pub(crate) canon: PathBuf,
     /// The virtual path of `canon`.
-    vpath: String,
+    pub(crate) vpath: String,
 }
 
 /// A file opened for streaming by [`Files::open`].
@@ -179,7 +193,7 @@ pub struct Files {
     deny_src: Vec<String>,
     limits: Limits,
     /// (device, inode) of the agent's own key and config.
-    protected: Vec<(u64, u64)>,
+    pub(crate) protected: Vec<(u64, u64)>,
     permits: Arc<Semaphore>,
     pacer: Pacer,
 }
@@ -261,6 +275,8 @@ impl Files {
                 name: r.name.clone(),
                 shown: canon.display().to_string(),
                 mode: r.mode,
+                chmod: r.chmod,
+                max_file_bytes: r.max_file_bytes,
                 dir,
             });
         }
@@ -277,6 +293,8 @@ impl Files {
                     name: r.name.clone(),
                     path: r.shown.clone(),
                     mode: r.mode.as_str().to_string(),
+                    chmod: r.chmod,
+                    max_file_bytes: r.max_file_bytes,
                 })
                 .collect(),
             max_streams: self.limits.max_streams,
@@ -300,14 +318,14 @@ impl Files {
         &self.pacer
     }
 
-    fn root(&self, name: &str) -> Result<&Root, FsError> {
+    pub(crate) fn root(&self, name: &str) -> Result<&Root, FsError> {
         self.roots
             .iter()
             .find(|r| r.name == name)
             .ok_or(FsError::NotFound)
     }
 
-    fn check_deny(&self, vpath: &str) -> Result<(), FsError> {
+    pub(crate) fn check_deny(&self, vpath: &str) -> Result<(), FsError> {
         if self.deny.is_match(vpath) {
             Err(FsError::Denied("matches a deny glob"))
         } else {
@@ -317,7 +335,11 @@ impl Files {
 
     /// Resolves `rel` (every symlink followed, beneath the root only) and
     /// checks the result against the deny globs.
-    fn resolve<'a>(&'a self, root: &'a Root, rel: &[&str]) -> Result<Resolved<'a>, FsError> {
+    pub(crate) fn resolve<'a>(
+        &'a self,
+        root: &'a Root,
+        rel: &[&str],
+    ) -> Result<Resolved<'a>, FsError> {
         let canon = resolve_beneath(&root.dir, rel)?;
         let vpath = virtual_path(&root.name, &canon)?;
         self.check_deny(&vpath)?;
@@ -325,7 +347,7 @@ impl Files {
     }
 
     /// Parses `p`, finds its root and checks the requested path.
-    fn request<'p>(&self, p: &'p str) -> Result<Option<(&Root, Vec<&'p str>)>, FsError> {
+    pub(crate) fn request<'p>(&self, p: &'p str) -> Result<Option<(&Root, Vec<&'p str>)>, FsError> {
         match path::parse(p)? {
             VPath::Top => Ok(None),
             VPath::InRoot { root, rel } => {
@@ -510,7 +532,7 @@ pub const MAX_SYMLINKS: u32 = 40;
 /// component on platforms without `O_PATH`, which blocks on a FIFO.)
 /// Absolute link targets and `..` above the root are refused, as
 /// `RESOLVE_BENEATH` would.
-fn resolve_beneath(dir: &Dir, rel: &[&str]) -> Result<PathBuf, FsError> {
+pub(crate) fn resolve_beneath(dir: &Dir, rel: &[&str]) -> Result<PathBuf, FsError> {
     let mut todo: std::collections::VecDeque<std::ffi::OsString> =
         rel.iter().map(Into::into).collect();
     let mut cur = PathBuf::new();
@@ -572,7 +594,7 @@ fn metadata(r: &Resolved<'_>) -> Result<Metadata, FsError> {
 
 /// The virtual path of `canon` (relative, from `Dir::canonicalize`) in
 /// `root`. Anything that can't be represented is refused.
-fn virtual_path(root: &str, canon: &Path) -> Result<String, FsError> {
+pub(crate) fn virtual_path(root: &str, canon: &Path) -> Result<String, FsError> {
     let mut v = format!("/{root}");
     for c in canon.components() {
         match c {
@@ -593,7 +615,7 @@ fn virtual_path(root: &str, canon: &Path) -> Result<String, FsError> {
     Ok(v)
 }
 
-fn info(name: &str, md: &Metadata) -> pb::FileInfo {
+pub(crate) fn info(name: &str, md: &Metadata) -> pb::FileInfo {
     let ft = md.file_type();
     let kind = if ft.is_dir() {
         pb::FileKind::Dir

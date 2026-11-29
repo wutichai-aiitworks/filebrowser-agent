@@ -412,6 +412,7 @@ dependencies = [
  "proptest",
  "prost",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "tempfile",

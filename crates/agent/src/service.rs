@@ -25,12 +25,14 @@ pub mod pb {
 
 use pb::agent_server::Agent;
 use pb::{
-    DirChunk, EnrollRequest, EnrollResponse, EnrollResultRequest, EnrollResultResponse, FileInfo,
-    HeartbeatEvent, HeartbeatRequest, HelloRequest, HelloResponse, OpenChunk, OpenRequest,
-    OpenTrailer, PathRequest, RealPathResponse, RevokeRequest, RevokeResponse, open_chunk,
+    ChmodRequest, DirChunk, EnrollRequest, EnrollResponse, EnrollResultRequest,
+    EnrollResultResponse, FileInfo, HeartbeatEvent, HeartbeatRequest, HelloRequest, HelloResponse,
+    OpenChunk, OpenRequest, OpenTrailer, PathRequest, PutMsg, PutTrailer, RealPathResponse,
+    RenameRequest, RevokeRequest, RevokeResponse, open_chunk,
 };
 
 use crate::files::{self, Files, FsError};
+use crate::write::Upload;
 
 pub use fbagent_core::limits::PROTOCOL_VERSION;
 /// Heartbeat interval bounds; the CP's request is clamped into them.
@@ -148,20 +150,23 @@ impl AgentService {
     }
 
     /// Runs a unary file op on the blocking pool within the RPC deadline.
-    async fn unary<T: Send + 'static>(
+    /// `shown` names the request's path(s) for the audit line.
+    async fn unary<M: Send + 'static, T: Send + 'static>(
         &self,
         op: &'static str,
-        req: Request<PathRequest>,
-        f: impl FnOnce(&Files, &str) -> Result<T, FsError> + Send + 'static,
+        req: Request<M>,
+        shown: impl FnOnce(&M) -> String,
+        f: impl FnOnce(&Files, M) -> Result<T, FsError> + Send + 'static,
     ) -> Result<Response<T>, Status> {
         let a = self.admit(op, &req)?;
-        let p = req.into_inner().path;
+        let msg = req.into_inner();
+        let p = shown(&msg);
         let timeout = a.files.timeout();
-        let (files, path) = (a.files.clone(), p.clone());
+        let files = a.files.clone();
         let permit = a.permit;
         let job = tokio::task::spawn_blocking(move || {
             let _slot = permit;
-            f(&files, &path)
+            f(&files, msg)
         });
         let res = match tokio::time::timeout(timeout, job).await {
             Err(_) => Err(Status::deadline_exceeded(
@@ -173,6 +178,63 @@ impl AgentService {
         a.audit.done(&p, outcome(&res), 0);
         res.map(Response::new)
     }
+}
+
+/// What the async side of a Put hands the blocking writer.
+enum PutCmd {
+    Data(Vec<u8>),
+    Commit(PutTrailer),
+}
+
+/// The next message of a Put stream, within `t`.
+async fn next_put(
+    st: &mut tonic::Streaming<PutMsg>,
+    t: std::time::Duration,
+) -> Result<pb::put_msg::Part, Status> {
+    match tokio::time::timeout(t, st.message()).await {
+        Err(_) => Err(Status::deadline_exceeded("the upload stalled")),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(None)) => Err(Status::cancelled("the upload ended before its trailer")),
+        Ok(Ok(Some(PutMsg { part: None }))) => Err(Status::invalid_argument("empty put message")),
+        Ok(Ok(Some(PutMsg { part: Some(p) }))) => Ok(p),
+    }
+}
+
+/// Passes data and the trailer to the writer until the trailer, an error,
+/// or the writer stopping (it has its own error to report).
+async fn feed_upload(
+    st: &mut tonic::Streaming<PutMsg>,
+    tx: &mpsc::Sender<PutCmd>,
+    t: std::time::Duration,
+) -> Result<(), Status> {
+    loop {
+        let cmd = match next_put(st, t).await? {
+            pb::put_msg::Part::Data(d) if d.len() <= MAX_CHUNK_BYTES => PutCmd::Data(d),
+            pb::put_msg::Part::Data(_) => return Err(Status::invalid_argument("chunk too large")),
+            pb::put_msg::Part::Trailer(tr) => PutCmd::Commit(tr),
+            pb::put_msg::Part::Header(_) => return Err(Status::invalid_argument("second header")),
+        };
+        let last = matches!(cmd, PutCmd::Commit(_));
+        if tx.send(cmd).await.is_err() || last {
+            return Ok(());
+        }
+    }
+}
+
+/// The blocking side of a Put: writes chunks, commits on the trailer.
+/// The channel closing first drops `up`, which removes its temp file.
+fn run_upload(
+    mut up: Upload,
+    mut rx: mpsc::Receiver<PutCmd>,
+    mtime_unix_ms: i64,
+) -> Result<FileInfo, FsError> {
+    while let Some(cmd) = rx.blocking_recv() {
+        match cmd {
+            PutCmd::Data(d) => up.write(&d)?,
+            PutCmd::Commit(tr) => return up.commit(tr.bytes, &tr.sha256, mtime_unix_ms),
+        }
+    }
+    Err(FsError::Aborted)
 }
 
 /// An admitted file RPC: its audit record, slot and files.
@@ -241,6 +303,9 @@ fn code_name(c: tonic::Code) -> &'static str {
         tonic::Code::ResourceExhausted => "busy",
         tonic::Code::DeadlineExceeded => "timeout",
         tonic::Code::Cancelled => "cancelled",
+        tonic::Code::AlreadyExists => "exists",
+        tonic::Code::OutOfRange => "too_large",
+        tonic::Code::DataLoss => "data_loss",
         _ => "error",
     }
 }
@@ -253,6 +318,11 @@ pub fn status_of(e: FsError) -> Status {
         FsError::NotFound => Status::not_found(msg),
         FsError::Denied(_) => Status::permission_denied(msg),
         FsError::NotDir | FsError::NotFile => Status::failed_precondition(msg),
+        FsError::Exists => Status::already_exists(msg),
+        FsError::TooLarge => Status::out_of_range(msg),
+        FsError::Integrity => Status::data_loss(msg),
+        FsError::Aborted => Status::cancelled(msg),
+        FsError::Invalid(_) => Status::invalid_argument(msg),
         FsError::Io(err) => {
             tracing::warn!(error = %err, "file operation i/o error");
             Status::internal(msg)
@@ -369,20 +439,25 @@ impl Agent for AgentService {
     }
 
     async fn stat(&self, req: Request<PathRequest>) -> Result<Response<FileInfo>, Status> {
-        self.unary("stat", req, |f, p| f.stat(p)).await
+        self.unary("stat", req, |m| m.path.clone(), |f, m| f.stat(&m.path))
+            .await
     }
 
     async fn lstat(&self, req: Request<PathRequest>) -> Result<Response<FileInfo>, Status> {
-        self.unary("lstat", req, |f, p| f.lstat(p)).await
+        self.unary("lstat", req, |m| m.path.clone(), |f, m| f.lstat(&m.path))
+            .await
     }
 
     async fn real_path(
         &self,
         req: Request<PathRequest>,
     ) -> Result<Response<RealPathResponse>, Status> {
-        self.unary("realpath", req, |f, p| {
-            f.real_path(p).map(|path| RealPathResponse { path })
-        })
+        self.unary(
+            "realpath",
+            req,
+            |m| m.path.clone(),
+            |f, m| f.real_path(&m.path).map(|path| RealPathResponse { path }),
+        )
         .await
     }
 
@@ -498,6 +573,85 @@ impl Agent for AgentService {
             audit.done(&r.path, if ok { "ok" } else { "cancelled" }, sent);
         });
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn put(
+        &self,
+        req: Request<tonic::Streaming<PutMsg>>,
+    ) -> Result<Response<FileInfo>, Status> {
+        let a = self.admit("put", &req)?;
+        let mut st = req.into_inner();
+        let t = a.files.timeout();
+        let header = match next_put(&mut st, t).await {
+            Ok(pb::put_msg::Part::Header(h)) => h,
+            Ok(_) => Err(Status::invalid_argument("a put must start with its header"))?,
+            Err(e) => {
+                a.audit.done("", code_name(e.code()), 0);
+                return Err(e);
+            }
+        };
+        let path = header.path.clone();
+        let (tx, rx) = mpsc::channel::<PutCmd>(2);
+        let (files, permit) = (a.files.clone(), a.permit);
+        let job = tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            let up = files.begin_put(&header.path, header.replace, header.limit)?;
+            run_upload(up, rx, header.mtime_unix_ms)
+        });
+        let fed = feed_upload(&mut st, &tx, t).await;
+        drop(tx);
+        let done = match job.await {
+            Ok(r) => r.map_err(status_of),
+            Err(_) => Err(Status::internal("file operation failed on the agent")),
+        };
+        // A stream failure explains an aborted upload better than "aborted".
+        let res = match (fed, done) {
+            (Err(e), Err(_)) => Err(e),
+            (_, d) => d,
+        };
+        let bytes = res.as_ref().map_or(0, |i| i.size);
+        a.audit.done(&path, outcome(&res), bytes);
+        res.map(Response::new)
+    }
+
+    async fn create_excl(&self, req: Request<PathRequest>) -> Result<Response<FileInfo>, Status> {
+        self.unary(
+            "create",
+            req,
+            |m| m.path.clone(),
+            |f, m| f.create_excl(&m.path),
+        )
+        .await
+    }
+
+    async fn mkdir_all(&self, req: Request<PathRequest>) -> Result<Response<FileInfo>, Status> {
+        self.unary(
+            "mkdir",
+            req,
+            |m| m.path.clone(),
+            |f, m| f.mkdir_all(&m.path),
+        )
+        .await
+    }
+
+    async fn rename(&self, req: Request<RenameRequest>) -> Result<Response<FileInfo>, Status> {
+        self.unary(
+            "rename",
+            req,
+            |m| format!("{} -> {}", m.from, m.to),
+            |f, m| f.rename(&m.from, &m.to, m.replace),
+        )
+        .await
+    }
+
+    async fn chmod(&self, req: Request<ChmodRequest>) -> Result<Response<FileInfo>, Status> {
+        self.unary(
+            "chmod",
+            req,
+            |m| format!("{} {:o}", m.path, m.mode),
+            |f, m| f.chmod(&m.path, m.mode),
+        )
+        .await
     }
 }
 

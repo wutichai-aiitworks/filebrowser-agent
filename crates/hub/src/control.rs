@@ -31,10 +31,11 @@ use crate::pb::hub::hub_client::HubClient;
 use crate::pb::hub::hub_server::{Hub as HubApi, HubServer};
 use crate::pb::hub::{
     AgentInfo, AgentState as PbState, ApproveRequest, ApproveResponse, CancelTokenRequest,
-    CancelTokenResponse, DirChunk, DisconnectRequest, DisconnectResponse, Enrollment, FileInfo,
-    FileRequest, IssueTokenRequest, IssueTokenResponse, ListAgentsRequest, ListAgentsResponse,
-    ListEnrollmentsRequest, ListEnrollmentsResponse, OpenChunk, OpenFileRequest, RealPathResponse,
-    RevokeRequest, RevokeResponse, StatusRequest, StatusResponse, TokenInfo,
+    CancelTokenResponse, ChmodFileRequest, DirChunk, DisconnectRequest, DisconnectResponse,
+    Enrollment, FileInfo, FileRequest, IssueTokenRequest, IssueTokenResponse, ListAgentsRequest,
+    ListAgentsResponse, ListEnrollmentsRequest, ListEnrollmentsResponse, OpenChunk,
+    OpenFileRequest, PutFileMsg, RealPathResponse, RenameFileRequest, RevokeRequest,
+    RevokeResponse, StatusRequest, StatusResponse, TokenInfo,
 };
 use crate::registry::{AgentRecord, AgentState, MAX_TOKEN_TTL, RegistryError};
 use tokio_stream::wrappers::ReceiverStream;
@@ -404,6 +405,46 @@ impl HubApi for ControlService {
         let c = Caller::of(&req);
         self.files
             .open(c, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn put(
+        &self,
+        req: Request<tonic::Streaming<PutFileMsg>>,
+    ) -> Result<Response<FileInfo>, Status> {
+        let c = Caller::of(&req);
+        self.files.put(c, req.into_inner()).await.map(Response::new)
+    }
+
+    async fn create_excl(&self, req: Request<FileRequest>) -> Result<Response<FileInfo>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .create_excl(&c, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn mkdir_all(&self, req: Request<FileRequest>) -> Result<Response<FileInfo>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .mkdir_all(&c, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn rename(&self, req: Request<RenameFileRequest>) -> Result<Response<FileInfo>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .rename(&c, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn chmod(&self, req: Request<ChmodFileRequest>) -> Result<Response<FileInfo>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .chmod(&c, req.into_inner())
             .await
             .map(Response::new)
     }
