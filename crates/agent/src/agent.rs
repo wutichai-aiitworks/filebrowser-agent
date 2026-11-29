@@ -105,6 +105,9 @@ pub struct Agent {
     enroll: Option<EnrollToken>,
     /// What sessions serve to the hub (P2).
     files: Arc<Files>,
+    /// Connection state for the local admin socket (P5).
+    #[cfg(unix)]
+    live: Arc<crate::ctl::Live>,
 }
 
 impl Agent {
@@ -127,7 +130,31 @@ impl Agent {
             version,
             enroll: None,
             files: Arc::new(Files::empty()),
+            #[cfg(unix)]
+            live: Arc::default(),
         })
+    }
+
+    /// The connection state the local admin socket reports (P5).
+    #[cfg(unix)]
+    pub fn live(&self) -> Arc<crate::ctl::Live> {
+        self.live.clone()
+    }
+
+    /// The fbhub address this agent dials.
+    pub fn hub_address(&self) -> &str {
+        &self.hub_address
+    }
+
+    /// The hub keys the next connection will accept (P5: announced keys
+    /// plus the configured pin, minus retired ones).
+    pub fn trusted_hub_pins(&self) -> Vec<Pin> {
+        match &self.key_path {
+            Some(k) => crate::hubpins::HubPins::load(k)
+                .map(|h| h.effective(&self.hub_pin))
+                .unwrap_or_default(),
+            None => vec![self.hub_pin.clone()],
+        }
     }
 
     /// Serves `files` on every session (no roots by default).
@@ -161,6 +188,8 @@ impl Agent {
             version,
             enroll: Some(token),
             files: Arc::new(Files::empty()),
+            #[cfg(unix)]
+            live: Arc::default(),
         })
     }
 
@@ -212,6 +241,8 @@ impl Agent {
         loop {
             let start = Instant::now();
             let res = self.connect_once(&cancel).await;
+            #[cfg(unix)]
+            self.live.ended(res.as_ref().err().map(ToString::to_string));
             if cancel.is_cancelled() {
                 return Stopped::Cancelled;
             }
@@ -340,6 +371,8 @@ impl Agent {
             return Err(AgentError::Alpn);
         }
         tracing::info!(hub = %self.hub_address, enrolling = self.enroll.is_some(), "connected to control plane");
+        #[cfg(unix)]
+        self.live.connected();
 
         let (tx, mut rx) = mpsc::channel(4);
         let mut svc = AgentService::new(id, self.version.clone())

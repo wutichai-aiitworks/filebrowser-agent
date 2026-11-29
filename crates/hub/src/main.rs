@@ -154,9 +154,10 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
                 "finish" => Some(false),
                 "force-finish" => Some(true),
                 o => {
-                    return Err(
-                        format!("rotate-hub {o:?}: expected begin, finish or force-finish").into(),
-                    );
+                    return Err(format!(
+                        "rotate-hub {o:?}: expected begin, finish or force-finish"
+                    )
+                    .into());
                 }
             };
             (Ctl::RotateHub(step), a)

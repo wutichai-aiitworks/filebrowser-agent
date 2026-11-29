@@ -44,6 +44,12 @@ rpc_timeout_secs = 120        # per call, and per chunk of a stream
 # out of listings. `*` stays in one component; `**` spans any.
 globs = ["**/.ssh", "**/.ssh/**", "**/*.pem", "**/*.key", "**/.env", "**/.env.*"]
 
+[ctl]
+# Local, read-only admin socket: `filebrowser-agent status` (as root) then
+# also shows whether the running agent is connected, its last error and the
+# hub keys it trusts. Only root and the agent's user may connect.
+socket = "/run/filebrowser-agent/ctl.sock"
+
 [sandbox]
 # Landlock (Linux >= 5.13): the agent confines itself to its roots, key,
 # config and the hub's TCP port before it starts serving.

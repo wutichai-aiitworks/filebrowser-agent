@@ -17,6 +17,9 @@ RestartPreventExitStatus=3
 
 StateDirectory=filebrowser-agent
 StateDirectoryMode=0700
+# /run/filebrowser-agent: the local admin socket ([ctl] in agent.toml).
+RuntimeDirectory=filebrowser-agent
+RuntimeDirectoryMode=0700
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -51,8 +54,9 @@ SystemCallErrorNumber=EPERM
 # allow them explicitly; without this the kernel looks Landlock-less and a
 # "best-effort" agent would run unsandboxed (scripts/ci/systemd-smoke.sh).
 SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self
-# The agent never listens and only dials the hub. Outbound only, IPv4/6:
-RestrictAddressFamilies=AF_INET AF_INET6
+# The agent never listens on the network and only dials the hub; AF_UNIX is
+# its local, read-only admin socket (root and the agent user only).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # Egress only to fbhub over WireGuard: replace with the hub's address.
 IPAddressDeny=any
 IPAddressAllow=10.8.0.1/32

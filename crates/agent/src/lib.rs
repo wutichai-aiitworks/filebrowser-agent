@@ -6,6 +6,8 @@
 pub mod agent;
 pub mod approve;
 pub mod config;
+#[cfg(unix)]
+pub mod ctl;
 pub mod files;
 pub mod hubpins;
 pub mod sandbox;

@@ -61,6 +61,8 @@ pub enum ConfigError {
     Limits(String),
     #[error("deny.globs: {0}")]
     Deny(String),
+    #[error("ctl.socket must be an absolute path, not {0:?}")]
+    Ctl(String),
     #[error("approvers: {0}")]
     Approvers(String),
 }
@@ -81,6 +83,15 @@ struct Raw {
     /// P5: people whose passkeys may approve deletes.
     #[serde(default)]
     approvers: Vec<crate::approve::RawApprover>,
+    /// P5: the local admin socket.
+    #[serde(default)]
+    ctl: RawCtl,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCtl {
+    socket: Option<PathBuf>,
 }
 
 /// P5: whether a root allows delete, and how.
@@ -235,6 +246,8 @@ pub struct Config {
     pub sandbox: Sandbox,
     /// P5: passkey approvers (validated).
     pub approvers: Vec<crate::approve::Approver>,
+    /// P5: where the local admin socket listens (`None`: no socket).
+    pub ctl_socket: Option<PathBuf>,
 }
 
 impl Config {
@@ -270,7 +283,13 @@ impl Config {
                 "delete = \"passkey\" needs at least one [[approvers]] entry".into(),
             ));
         }
+        if let Some(s) = &raw.ctl.socket
+            && !s.is_absolute()
+        {
+            return Err(ConfigError::Ctl(s.display().to_string()));
+        }
         Ok(Self {
+            ctl_socket: raw.ctl.socket,
             key: raw.key,
             hub_address: raw.hub.address,
             hub_pin,
@@ -417,6 +436,61 @@ mod tests {
         assert_eq!(p.deny_globs, vec!["**/.ssh/**".to_string()]);
     }
 
+    /// An `[[approvers]]` entry with a real Ed25519 key.
+    fn approver_toml() -> String {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        let k = Ed25519KeyPair::generate().unwrap();
+        let spki = [
+            &fbagent_core::identity::ED25519_SPKI_PREFIX[..],
+            k.public_key().as_ref(),
+        ]
+        .concat();
+        format!(
+            "[[approvers]]\nname = \"alice\"\ncredential_id = \"{}\"\npublic_key = \"{}\"\n\
+             rp_id = \"files.example.com\"\norigins = [\"https://files.example.com\"]\n",
+            data_encoding::BASE64URL_NOPAD.encode(&[7u8; 16]),
+            data_encoding::BASE64.encode(&spki)
+        )
+    }
+
+    /// P5: delete = "passkey" needs a writable root and an approver.
+    #[test]
+    fn passkey_delete_rules() {
+        let pin = NodeKey::generate().unwrap().pin().to_string();
+        let rw = "[[roots]]\nname = \"a\"\npath = \"/a\"\nmode = \"rw\"\ndelete = \"passkey\"\n";
+        let c = Config::parse(&(doc(&pin, "") + rw + &approver_toml())).unwrap();
+        assert_eq!(c.policy.roots[0].delete, Delete::Passkey);
+        assert_eq!(c.approvers.len(), 1);
+        let plain =
+            Config::parse(&(doc(&pin, "") + "[[roots]]\nname = \"a\"\npath = \"/a\"\n")).unwrap();
+        assert_eq!(
+            plain.policy.roots[0].delete,
+            Delete::Never,
+            "never by default"
+        );
+
+        let no_approver = Config::parse(&(doc(&pin, "") + rw)).unwrap_err();
+        assert!(
+            matches!(no_approver, ConfigError::Approvers(_)),
+            "{no_approver}"
+        );
+        let ro = rw.replace("mode = \"rw\"\n", "");
+        assert!(
+            Config::parse(&(doc(&pin, "") + &ro + &approver_toml())).is_err(),
+            "ro root"
+        );
+        let bad = approver_toml().replace("https://files.example.com", "http://files.example.com");
+        assert!(
+            Config::parse(&(doc(&pin, "") + rw + &bad)).is_err(),
+            "bad approver"
+        );
+        let typo = rw.replace("passkey", "always");
+        assert!(
+            Config::parse(&(doc(&pin, "") + &typo + &approver_toml())).is_err(),
+            "bad value"
+        );
+    }
+
     #[test]
     fn rejects_invalid() {
         let pin = NodeKey::generate().unwrap().pin().to_string();
@@ -459,6 +533,11 @@ mod tests {
             ("limits typo", doc(&pin, "") + "[limits]\nmax_stream = 2\n"),
             ("bad glob", doc(&pin, "") + "[deny]\nglobs = [\"a[\"]\n"),
             ("deny typo", doc(&pin, "") + "[deny]\nglob = []\n"),
+            (
+                "relative ctl",
+                doc(&pin, "") + "[ctl]\nsocket = \"ctl.sock\"\n",
+            ),
+            ("ctl typo", doc(&pin, "") + "[ctl]\nsock = \"/run/x\"\n"),
             (
                 "chmod on ro",
                 doc(&pin, "") + "[[roots]]\nname = \"a\"\npath = \"/a\"\nchmod = true\n",

@@ -138,7 +138,15 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
                 "hub:         {}\nhub pin:     {}",
                 cfg.hub_address, cfg.hub_pin
             )?;
-            print_policy(out, &cfg)
+            print_policy(out, &cfg)?;
+            // P5: the running agent's view, if it has an admin socket.
+            if let Some(s) = &cfg.ctl_socket {
+                match filebrowser_agent::ctl::query(s) {
+                    Ok(v) => filebrowser_agent::ctl::print(out, &v)?,
+                    Err(e) => writeln!(out, "running:     unknown ({e})")?,
+                }
+            }
+            Ok(())
         }
         "run" => run(&parse(rest, 0, &["--config"])?.config()),
         "version" => {
@@ -283,6 +291,14 @@ fn run(config: &Path) -> Res {
     files.set_approvals(filebrowser_agent::approve::Approvals::new(
         cfg.approvers.clone(),
     ));
+    // P5: the admin socket is bound before the sandbox (no socket-creation
+    // right needed afterwards).
+    let ctl = cfg
+        .ctl_socket
+        .as_deref()
+        .map(filebrowser_agent::ctl::bind)
+        .transpose()
+        .map_err(|e| format!("ctl socket: {e}"))?;
     // Sandbox before any thread exists: the runtime's workers inherit it.
     let iso = sandbox::apply(&cfg, config, &files)?;
     files.set_isolation(iso.summary.clone());
@@ -309,8 +325,17 @@ fn run(config: &Path) -> Res {
     } else {
         tracing::warn!(isolation = %iso.summary, "reduced isolation: running without Landlock");
     }
+    let agent = std::sync::Arc::new(agent);
     let stopped = runtime()?.block_on(async move {
         let cancel = CancellationToken::new();
+        if let Some(l) = ctl {
+            let (a, f) = (agent.clone(), files.clone());
+            tokio::spawn(filebrowser_agent::ctl::serve(
+                l,
+                move || status_json(&a, &f),
+                cancel.clone(),
+            ));
+        }
         let c = cancel.clone();
         tokio::spawn(async move {
             shutdown_signal().await;
@@ -335,6 +360,29 @@ fn run(config: &Path) -> Res {
             Err(Revoked.into())
         }
     }
+}
+
+/// The admin socket's answer (P5).
+fn status_json(agent: &Agent, files: &Files) -> serde_json::Value {
+    let p = files.policy();
+    let mut v = agent.live().json();
+    v["version"] = filebrowser_agent::VERSION.into();
+    v["agent_id"] = agent.id().into();
+    v["hub"] = agent.hub_address().into();
+    v["isolation"] = p.isolation.clone().into();
+    v["hub_pins"] = agent
+        .trusted_hub_pins()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .into();
+    v["roots"] = p
+        .roots
+        .iter()
+        .map(|r| serde_json::json!({"name": r.name, "path": r.path, "mode": r.mode, "delete": r.delete}))
+        .collect::<Vec<_>>()
+        .into();
+    v
 }
 
 async fn shutdown_signal() {
@@ -410,6 +458,20 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("roots:       none"), "{out}");
+        assert!(!out.contains("running:"), "no ctl socket configured");
+
+        // P5: with an admin socket configured but no agent behind it.
+        let sock = dir.path().join("ctl.sock");
+        let mut text = std::fs::read_to_string(&cfg).unwrap();
+        text.push_str(&format!(
+            "[ctl]\nsocket = {}\n",
+            toml_str(sock.to_str().unwrap()).unwrap()
+        ));
+        std::fs::write(&cfg, text).unwrap();
+        let mut out = Vec::new();
+        dispatch(&s(&["status", "--config", cfg.to_str().unwrap()]), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("running:     unknown ("), "{out}");
     }
 
     #[test]
