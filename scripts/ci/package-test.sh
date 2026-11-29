@@ -32,4 +32,12 @@ echo "# local edit" >> /etc/systemd/system/filebrowser-agent.service
 echo x >> "$d/deploy/fbhub.service"
 if "$d/install.sh" --hub >/dev/null 2>&1; then echo "altered extraction installed"; exit 1; fi
 echo "install: binaries, users, units ok; idempotent; edits kept (.new); manifest enforced"
+# P5: an SBOM per binary, covered by the manifest (and so the signature).
+for b in filebrowser-agent fbhub; do
+  s="$d/sbom/$b.cdx.json"
+  grep -q '"bomFormat": *"CycloneDX"' "$s" || { echo "$b: no CycloneDX SBOM"; exit 1; }
+  grep -q '"name": *"rustls"' "$s" || { echo "$b: SBOM lacks dependencies"; exit 1; }
+  grep -q "sbom/$b.cdx.json" "$d/SHA256SUMS" || { echo "$b: SBOM not in the manifest"; exit 1; }
+done
+echo "sbom: CycloneDX 1.5 for both binaries, in the signed manifest"
 echo PACKAGE-OK

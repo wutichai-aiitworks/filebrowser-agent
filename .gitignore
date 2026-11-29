@@ -4,3 +4,4 @@ lcov.info
 .scannerwork/
 .ci-status/
 *.key
+*.cdx.json

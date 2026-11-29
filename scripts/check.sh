@@ -27,6 +27,9 @@ step "cargo build (both binaries)"   cargo build --locked --workspace
 step "cargo test + coverage"         cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
 step "cargo deny"                    cargo deny --locked check advisories licenses bans sources
 step "e2e: fbhub <-> agent binaries" cargo test --locked -p fbhub --test e2e
+if [[ "$(uname -s)" == Darwin ]]; then
+  step "macos package: signed, SBOM, launchd" ./scripts/ci/macos-package-test.sh
+fi
 step "sonar quality gate"            ./sonar.sh
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   step "linux: clippy + tests + Landlock"  ./scripts/linux-check.sh rust

@@ -178,7 +178,7 @@ a live parent-swap race; none may leave a trace inside or outside the root.
 - **systemd.** Both units add the full hardening set (`ProtectProc`,
   `ProcSubset`, `ProtectClock`, `RestrictSUIDSGID`, `PrivateMounts`, a tight
   syscall filter, IP allow lists, …). `systemd-analyze security` scores
-  them 1.1 (agent) and 1.2 (hub), gated at ≤ 1.5. The agent unit allows the
+  them 1.2 (agent, 1.1 before the P5 admin socket added `AF_UNIX`) and 1.2 (hub), gated at ≤ 1.5. The agent unit allows the
   `landlock_*` syscalls explicitly: systemd 252's `@system-service` lacks
   them, which made the kernel look Landlock-less (found by the systemd smoke
   test). `PrivateUsers=` is deliberately off: it would remap filebrowser's
@@ -222,6 +222,64 @@ one.
   own key or config. Links are removed as links.
 - The audit line names the approver.
 
+## fbhub key rotation (P5)
+
+fbhub can replace its own key without re-enrolling a single agent
+(`fbhub rotate-hub begin|finish|force-finish`, or **Rotate hub key** in
+Settings → Agents; both need the admin's password in filebrowser).
+
+1. **Begin.** fbhub writes its next key beside the current one
+   (`hub.key.next`, 0600) and announces it (`TrustHubKey`) to every agent,
+   live or as it connects. The agent records it in `<agent key>.hubpins`
+   (0600; the root-owned agent.toml stays untouched) and from then on accepts
+   either key. fbhub keeps serving the current key.
+2. **Finish.** Refused while an active agent hasn't recorded the next key
+   (it would have to re-enroll), unless forced. fbhub tells connected agents
+   the new key is now their only one, replaces `hub.key`, swaps its TLS
+   identity and closes sessions; agents reconnect within seconds. An agent
+   that was offline at the finish but had recorded the key reconnects and is
+   told then.
+3. **Retire.** The exclusive announcement retires every other hub key on the
+   agent, the agent.toml pin included, and a retired key is never trusted
+   again: a leaked old hub key can't impersonate fbhub, and a replayed
+   announcement can't undo the rotation. Set `hub.pin` in agent.toml to the
+   new pin for future enrollments.
+
+A restart resumes a rotation in progress, completes a finish that crashed
+after replacing the key file, and abandons one whose next key is gone.
+
+## Local admin socket (P5)
+
+With `[ctl] socket = "/run/filebrowser-agent/ctl.sock"` in agent.toml, the
+running agent answers one JSON status line on that socket: connected since,
+last error, sessions, isolation, roots and the hub keys it trusts.
+`filebrowser-agent status` (as root) then adds the live view:
+
+```
+running:     yes, connected to fbhub for 1840 s
+isolation:   landlock (abi 6, full)
+trusts hub:  sha256:…
+```
+
+It is read-only (nothing can be changed through it), 0600, and checks the
+peer's credentials: root and the agent's own user only. It is bound before
+the Landlock sandbox, so the confined agent never needs the right to create
+socket files. The unit allows `AF_UNIX` and provides `/run/filebrowser-agent`.
+
+## Releases: SBOM and macOS (P5)
+
+- Every release tarball carries a **CycloneDX 1.5 SBOM** per binary
+  (`sbom/filebrowser-agent.cdx.json`, `sbom/fbhub.cdx.json`, made by
+  `cargo-cyclonedx` for the release target, runtime dependencies only). They
+  are in the tarball's `SHA256SUMS`, so the release signature covers them.
+- **macOS** (reduced tier: path jail, no Landlock):
+  `RELEASE_KEY=… scripts/package-macos.sh arm64|amd64` builds a signed
+  tarball with the agent, a launchd job and `install-macos.sh` (hidden
+  `_fbagent` user, `/usr/local/{etc,var}/filebrowser-agent`, never starts
+  anything). launchd keeps the agent alive only while its key exists, so a
+  revoked agent (which deletes its key) stays stopped. Verify it with
+  `deploy/verify-release.sh` as on Linux. fbhub is Linux-only.
+
 ## Try it locally
 
 ```bash
@@ -254,7 +312,7 @@ $B/fbhub revoke <AGENT_ID> $S        # the agent deletes $d/a.key and exits 3
 ```
 
 `deploy/` has documented config examples and hardened systemd units for
-both daemons.
+both daemons, and `deploy/macos/` the launchd job and installer.
 
 ## Checks
 

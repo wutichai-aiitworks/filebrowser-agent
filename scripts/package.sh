@@ -5,7 +5,8 @@
 #
 # Produces in dist/:
 #   filebrowser-agent-<version>-linux-<arch>.tar.gz       binaries, units,
-#        example configs, install.sh, and a SHA256SUMS manifest inside
+#        example configs, install.sh, CycloneDX SBOMs (sbom/), and a
+#        SHA256SUMS manifest inside
 #   …tar.gz.sig     SSH signature (namespace filebrowser-agent-release)
 #   …tar.gz.sha256  checksum, for convenience (the signature is what counts)
 #
@@ -33,8 +34,12 @@ docker run --rm --platform "linux/$ARCH" -v "$PWD":/src:ro -w /src \
   -v "$PWD/dist":/dist -e CARGO_TARGET_DIR=/target -e VERSION="$VERSION" \
   "$IMAGE-$ARCH" sh -c "
     cargo build --locked --release --target $TARGET -p filebrowser-agent -p fbhub --quiet &&
-    mkdir -p /dist/$NAME/bin &&
-    cp /target/$TARGET/release/filebrowser-agent /target/$TARGET/release/fbhub /dist/$NAME/bin/"
+    mkdir -p /dist/$NAME/bin /dist/$NAME/sbom &&
+    cp /target/$TARGET/release/filebrowser-agent /target/$TARGET/release/fbhub /dist/$NAME/bin/ &&
+    mkdir /tmp/s && tar -C /src --exclude=./target --exclude=./dist --exclude=./.git -cf - . | tar -C /tmp/s -xf - &&
+    cd /tmp/s && cargo cyclonedx -q --format json --spec-version 1.5 \
+      --target $TARGET --no-build-deps &&
+    cp crates/agent/filebrowser-agent.cdx.json crates/hub/fbhub.cdx.json /dist/$NAME/sbom/"
 
 mkdir -p "dist/$NAME/deploy"
 cp deploy/filebrowser-agent.service deploy/fbhub.service deploy/agent.toml.example \

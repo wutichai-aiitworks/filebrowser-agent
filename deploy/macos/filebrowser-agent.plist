@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  /Library/LaunchDaemons/filebrowser-agent.plist (root:wheel 0644), P5.
+  Installed by install-macos.sh. Start: launchctl bootstrap system <this file>
+
+  macOS has no Landlock: set [sandbox] landlock = "best-effort" (the agent
+  reports "reduced isolation" to fbhub) or "off" in agent.toml.
+
+  KeepAlive follows the key file: the agent deletes its key when fbhub
+  revokes it, and launchd then stops restarting it (systemd's
+  RestartPreventExitStatus=3 on Linux).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>filebrowser-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/filebrowser-agent</string>
+    <string>run</string>
+    <string>--config</string>
+    <string>/usr/local/etc/filebrowser-agent/agent.toml</string>
+  </array>
+  <key>UserName</key>
+  <string>_fbagent</string>
+  <key>GroupName</key>
+  <string>_fbagent</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>PathState</key>
+    <dict>
+      <key>/usr/local/var/filebrowser-agent/agent.key</key>
+      <true/>
+    </dict>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/log/filebrowser-agent.log</string>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+</dict>
+</plist>
