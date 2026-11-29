@@ -18,20 +18,47 @@ RestartPreventExitStatus=3
 StateDirectory=filebrowser-agent
 StateDirectoryMode=0700
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
+PrivateMounts=yes
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+DevicePolicy=closed
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
 RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+KeyringMode=private
+RemoveIPC=yes
+UMask=0077
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-CapabilityBoundingSet=
+SystemCallFilter=~@privileged @resources @mount @module @raw-io @reboot @swap @cpu-emulation @debug @obsolete @clock
+SystemCallErrorNumber=EPERM
+# Landlock (P4): the agent also sandboxes itself (agent.toml [sandbox]).
+# @system-service lacks the landlock_* syscalls on older systemd (252), so
+# allow them explicitly; without this the kernel looks Landlock-less and a
+# "best-effort" agent would run unsandboxed (scripts/ci/systemd-smoke.sh).
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self
+# The agent never listens and only dials the hub. Outbound only, IPv4/6:
+RestrictAddressFamilies=AF_INET AF_INET6
+# Egress only to fbhub over WireGuard: replace with the hub's address.
+IPAddressDeny=any
+IPAddressAllow=10.8.0.1/32
+LimitNOFILE=4096
+TasksMax=64
+MemoryMax=256M
 # Exported roots (agent.toml [[roots]]): ProtectSystem=strict leaves the
 # filesystem readable but NOT writable, so every root with mode = "rw" must
 # also be listed here, e.g.:

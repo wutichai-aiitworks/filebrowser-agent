@@ -45,6 +45,7 @@ fn hub(agents: &[Pin]) -> Arc<Hub> {
         registry: common::registry(&enrolled),
         allow: vec!["127.0.0.0/8".parse().unwrap()],
         max_handshakes: 0,
+        per_ip_per_min: 0,
         heartbeat: Some(Duration::from_secs(1)),
     })
     .unwrap()

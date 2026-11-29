@@ -74,6 +74,28 @@ struct Raw {
     limits: RawLimits,
     #[serde(default)]
     deny: RawDeny,
+    #[serde(default)]
+    sandbox: RawSandbox,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSandbox {
+    landlock: Option<Sandbox>,
+}
+
+/// P4: how the agent confines itself with Landlock (Linux).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Sandbox {
+    /// Refuse to start without Landlock.
+    Required,
+    /// Use Landlock when the kernel has it; otherwise run and report
+    /// reduced isolation to the hub.
+    #[default]
+    BestEffort,
+    /// Don't sandbox (not recommended).
+    Off,
 }
 
 /// What a root allows.
@@ -182,6 +204,7 @@ pub struct Config {
     pub hub_address: String,
     pub hub_pin: Pin,
     pub policy: Policy,
+    pub sandbox: Sandbox,
 }
 
 impl Config {
@@ -211,6 +234,7 @@ impl Config {
             hub_address: raw.hub.address,
             hub_pin,
             policy,
+            sandbox: raw.sandbox.landlock.unwrap_or_default(),
         })
     }
 }
@@ -302,6 +326,11 @@ mod tests {
         assert_eq!(c.hub_pin, pin);
         assert_eq!(c.key, PathBuf::from("/k"));
         assert_eq!(c.policy, Policy::default(), "no roots: nothing exported");
+        assert_eq!(c.sandbox, Sandbox::BestEffort);
+        for (v, want) in [("required", Sandbox::Required), ("off", Sandbox::Off)] {
+            let t = doc(&pin.to_string(), "") + &format!("[sandbox]\nlandlock = \"{v}\"\n");
+            assert_eq!(Config::parse(&t).unwrap().sandbox, want);
+        }
     }
 
     /// The shipped example must stay valid (with a real pin filled in).
@@ -390,6 +419,14 @@ mod tests {
                 "zero max",
                 doc(&pin, "")
                     + "[[roots]]\nname = \"a\"\npath = \"/a\"\nmode = \"rw\"\nmax_file_bytes = 0\n",
+            ),
+            (
+                "bad sandbox",
+                doc(&pin, "") + "[sandbox]\nlandlock = \"maybe\"\n",
+            ),
+            (
+                "sandbox typo",
+                doc(&pin, "") + "[sandbox]\nlandlok = \"off\"\n",
             ),
             (
                 "delete is not a setting",

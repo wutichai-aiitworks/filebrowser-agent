@@ -19,7 +19,7 @@ Everything in this repo is **Rust**. Design and threat model:
 filebrowser is Go, so it doesn't link Rust code. It talks to fbhub through
 a client generated from [`proto/hub/v1/hub.proto`](proto/hub/v1/hub.proto).
 
-**Status: P3 (writes).** P0 delivered identity, mutual
+**Status: P4 (hardening).** P0 delivered identity, mutual
 pinning, the reverse gRPC session, Hello, Heartbeat with liveness
 enforcement and the control API (`Status`, `ListAgents`, `Disconnect`). P1
 added one-time enrollment tokens, the pending → approve → revoke lifecycle
@@ -27,8 +27,9 @@ and the persistent registry. P2 adds `Stat`, `Lstat`, `RealPath`, `ReadDir`
 and `Open` over a root-owned local policy (`[[roots]]`, `[limits]`,
 `[deny]`), forwarded by fbhub to exactly one agent. P3 adds `Put`,
 `CreateExcl`, `MkdirAll`, `Rename` and opt-in `Chmod` on roots marked
-`mode = "rw"`; there is no delete RPC in v1. Landlock and the systemd gate
-are P4.
+`mode = "rw"`; there is no delete RPC in v1. P4 adds Landlock, hardened
+systemd units with an exposure gate, a per-IP handshake limit, crash-safe
+key rotation and signed release packages.
 
 ### Agent lifecycle
 
@@ -165,6 +166,41 @@ symlinked parents and targets pointing out, deny globs, size caps, bad
 trailers, abandoned uploads, no-replace races, rename and chmod rules, and
 a live parent-swap race; none may leave a trace inside or outside the root.
 
+## Hardening (P4)
+
+- **Landlock.** Before its runtime starts, the agent confines itself
+  (`[sandbox] landlock = "required" | "best-effort" | "off"`): each root
+  through the jail's own directory handle (read-only, or the write rights
+  for `rw`), its key directory, its config read-only, resolver files, TCP
+  connect to the hub's port only and no bind (ABI ≥ 4), and no signals or
+  abstract sockets outside (ABI ≥ 6). The result is reported in Hello and
+  shown in filebrowser ("Landlock" or "reduced isolation", e.g. on macOS).
+- **systemd.** Both units add the full hardening set (`ProtectProc`,
+  `ProcSubset`, `ProtectClock`, `RestrictSUIDSGID`, `PrivateMounts`, a tight
+  syscall filter, IP allow lists, …). `systemd-analyze security` scores
+  them 1.1 (agent) and 1.2 (hub), gated at ≤ 1.5. The agent unit allows the
+  `landlock_*` syscalls explicitly: systemd 252's `@system-service` lacks
+  them, which made the kernel look Landlock-less (found by the systemd smoke
+  test). `PrivateUsers=` is deliberately off: it would remap filebrowser's
+  uid in fbhub's control-socket check.
+- **Handshake limit.** `handshakes_per_ip_per_min` (default 10) per source
+  IP, before any TLS byte, on top of `allow` and `max_handshakes`.
+- **Key rotation** (`fbhub rotate ID`, or Rotate key in filebrowser). The
+  agent writes `agent.key.next`; fbhub records it (both keys admitted);
+  then the agent renames it over its key and reconnects, which completes the
+  rotation: the record takes the new key and ID, and the old key is retired
+  (refused, even while an enrollment window is open). An agent that drops
+  off mid-way finishes on reconnect; one that lost its next key keeps its old
+  key and the rotation is abandoned.
+- **Signed releases.** `RELEASE_KEY=… scripts/package.sh arm64|amd64` builds
+  static musl binaries and signs the tarball with an SSH ed25519 key
+  (`ssh-keygen -Y sign`, namespace `filebrowser-agent-release`). Targets
+  verify it against an allowed-signers file you install out of band, before
+  extracting: `deploy/verify-release.sh TARBALL SIGNERS`. The tarball's
+  `install.sh` checks its internal manifest, installs binaries, users,
+  units and example configs, never overwrites an edited file, and starts
+  nothing.
+
 ## Try it locally
 
 ```bash
@@ -210,4 +246,10 @@ both daemons.
 4. cargo-deny;
 5. the e2e test on its own;
 6. the SonarQube quality gate (`./sonar.sh`, which needs
-   `SONAR_LOCAL_TOKEN`).
+   `SONAR_LOCAL_TOKEN`);
+7. with Docker, the Linux gates (`scripts/linux-check.sh`): clippy and all
+   tests on Linux including the Landlock suite; `systemd-analyze security`
+   ≤ 1.5 for both units; both daemons booted under the shipped units with
+   systemd as PID 1, Landlock required, serving a read and a write; and a
+   signed release that verifies (tampered, wrong-signer and foreign
+   signatures refused) and installs. Without Docker these show as SKIP.

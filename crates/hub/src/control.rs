@@ -35,10 +35,13 @@ use crate::pb::hub::{
     Enrollment, FileInfo, FileRequest, IssueTokenRequest, IssueTokenResponse, ListAgentsRequest,
     ListAgentsResponse, ListEnrollmentsRequest, ListEnrollmentsResponse, OpenChunk,
     OpenFileRequest, PutFileMsg, RealPathResponse, RenameFileRequest, RevokeRequest,
-    RevokeResponse, StatusRequest, StatusResponse, TokenInfo,
+    RevokeResponse, RotateKeyRequest, RotateKeyResponse, StatusRequest, StatusResponse, TokenInfo,
 };
 use crate::registry::{AgentRecord, AgentState, MAX_TOKEN_TTL, RegistryError};
 use tokio_stream::wrappers::ReceiverStream;
+
+/// How long RotateKey waits for the agent to reconnect with its new key.
+pub const ROTATE_WAIT: Duration = Duration::from_secs(10);
 
 /// Where and to whom the control API is served.
 #[derive(Debug, Clone)]
@@ -188,13 +191,16 @@ fn status(e: HubError) -> Status {
             RegistryError::UnknownAgent(_) => Status::not_found(e.to_string()),
             RegistryError::NotPending(..)
             | RegistryError::AlreadyRevoked(_)
+            | RegistryError::NotActive(..)
             | RegistryError::WrongPin(_) => Status::failed_precondition(e.to_string()),
+            RegistryError::KeyInUse => Status::already_exists(e.to_string()),
             _ => {
                 tracing::error!(error = %e, "registry failure");
                 Status::internal("registry failure; see the fbhub log")
             }
         },
-        HubError::NotServing => Status::unavailable(e.to_string()),
+        HubError::NotServing | HubError::Offline(_) => Status::unavailable(e.to_string()),
+        HubError::Rotation(_) => Status::failed_precondition(e.to_string()),
         _ => Status::internal(e.to_string()),
     }
 }
@@ -222,6 +228,8 @@ impl ControlService {
             created_unix_ms: a.created_unix_ms,
             approved_unix_ms: a.approved_unix_ms,
             revoked_unix_ms: a.revoked_unix_ms,
+            rotated_unix_ms: a.rotated_unix_ms,
+            rotation_pending: a.next_pin.is_some(),
         }
     }
 }
@@ -407,6 +415,20 @@ impl HubApi for ControlService {
             .open(c, req.into_inner())
             .await
             .map(Response::new)
+    }
+
+    async fn rotate_key(
+        &self,
+        req: Request<RotateKeyRequest>,
+    ) -> Result<Response<RotateKeyResponse>, Status> {
+        let id = req.into_inner().agent_id;
+        let (pin, completed) = self.hub.rotate(&id, ROTATE_WAIT).await.map_err(status)?;
+        tracing::warn!(agent = %id, new_agent = %pin.agent_id(), completed, "key rotation requested over control API");
+        Ok(Response::new(RotateKeyResponse {
+            new_agent_id: pin.agent_id(),
+            new_pin: pin.to_string(),
+            completed,
+        }))
     }
 
     async fn put(

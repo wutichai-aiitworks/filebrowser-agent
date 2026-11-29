@@ -196,6 +196,8 @@ pub struct Files {
     pub(crate) protected: Vec<(u64, u64)>,
     permits: Arc<Semaphore>,
     pacer: Pacer,
+    /// What the sandbox achieved (P4), reported in Hello.
+    isolation: String,
 }
 
 impl std::fmt::Debug for Files {
@@ -232,6 +234,7 @@ impl Files {
             protected,
             permits: Arc::new(Semaphore::new(p.limits.max_streams as usize)),
             pacer: Pacer::new(p.limits.max_bandwidth_bps),
+            isolation: "none: not sandboxed".into(),
         })
     }
 
@@ -301,7 +304,18 @@ impl Files {
             max_bandwidth_bps: self.limits.max_bandwidth_bps,
             rpc_timeout_secs: self.limits.rpc_timeout_secs,
             deny_globs: self.deny_src.clone(),
+            isolation: self.isolation.clone(),
         }
+    }
+
+    /// Records what the sandbox achieved, for Hello.
+    pub fn set_isolation(&mut self, summary: String) {
+        self.isolation = summary;
+    }
+
+    /// Each root's directory handle and mode, for the sandbox rules.
+    pub fn root_dirs(&self) -> impl Iterator<Item = (&Dir, Mode)> {
+        self.roots.iter().map(|r| (&r.dir, r.mode))
     }
 
     /// A slot for one file RPC, or `None` when all are in use.

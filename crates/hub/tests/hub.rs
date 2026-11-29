@@ -55,6 +55,7 @@ async fn start_hub(
         registry: common::registry(&enrolled),
         allow,
         max_handshakes: 0,
+        per_ip_per_min: 0,
         heartbeat,
     })
     .unwrap();
@@ -543,6 +544,20 @@ impl apb::agent_server::Agent for Liar {
     ) -> Result<Response<apb::FileInfo>, Status> {
         Err(Status::unimplemented("no"))
     }
+
+    async fn rotate(
+        &self,
+        _: Request<apb::RotateRequest>,
+    ) -> Result<Response<apb::RotateResponse>, Status> {
+        Err(Status::unimplemented("no"))
+    }
+
+    async fn rotate_commit(
+        &self,
+        _: Request<apb::RotateCommitRequest>,
+    ) -> Result<Response<apb::RotateCommitResponse>, Status> {
+        Err(Status::unimplemented("no"))
+    }
 }
 
 /// Serves `liar` as an enrolled agent; resolves when the hub drops it.
@@ -884,4 +899,30 @@ async fn hub_rejects_hostile_file_answers() {
         let _ = tokio::time::timeout(WAIT, conn).await;
         prev = Some(s);
     }
+}
+
+/// P4: past `per_ip_per_min`, a source is cut before any TLS byte.
+#[tokio::test]
+async fn per_ip_handshake_limit() {
+    let ak = key();
+    let hub = Hub::new(HubConfig {
+        key: key(),
+        registry: common::registry(&[ak.pin()]),
+        allow: loopback(),
+        max_handshakes: 0,
+        per_ip_per_min: 2,
+        heartbeat: None,
+    })
+    .unwrap();
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap().to_string();
+    let h = hub.clone();
+    tokio::spawn(async move { h.serve(ln).await });
+    wait_for("serving", || hub.advertised().is_some()).await;
+    assert!(probe(&addr, good_client(&ak, &hub)).await, "first");
+    assert!(probe(&addr, good_client(&ak, &hub)).await, "second");
+    assert!(
+        !probe(&addr, good_client(&ak, &hub)).await,
+        "third within the minute"
+    );
 }

@@ -41,3 +41,11 @@ rpc_timeout_secs = 120        # per call, and per chunk of a stream
 # AND on the path after symlinks are resolved. Matches are refused and left
 # out of listings. `*` stays in one component; `**` spans any.
 globs = ["**/.ssh", "**/.ssh/**", "**/*.pem", "**/*.key", "**/.env", "**/.env.*"]
+
+[sandbox]
+# Landlock (Linux >= 5.13): the agent confines itself to its roots, key,
+# config and the hub's TCP port before it starts serving.
+#   "required"     refuse to start without it (recommended on Linux)
+#   "best-effort"  run anyway and report "reduced isolation" (the default)
+#   "off"          don't sandbox
+landlock = "required"

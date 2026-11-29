@@ -59,6 +59,8 @@ pub enum AgentError {
     Closed,
     #[error("revoked by the control plane")]
     Revoked,
+    #[error("key rotated; reconnecting with the new key")]
+    Rotated,
     #[error("enrollment refused by the control plane: {0}")]
     Refused(String),
     #[error("control plane recorded agent {got}, but this key is {want}")]
@@ -87,8 +89,11 @@ enum Ended {
 /// A configured agent.
 pub struct Agent {
     hub_address: String,
-    tls: Arc<ClientConfig>,
-    id: String,
+    /// The current TLS identity and ID; swapped after a key rotation.
+    ident: std::sync::Mutex<(Arc<ClientConfig>, String)>,
+    hub_pin: Pin,
+    /// Where the key lives (P4 rotation reloads it from here).
+    key_path: Option<std::path::PathBuf>,
     version: String,
     /// Set when this agent only enrolls.
     enroll: Option<EnrollToken>,
@@ -105,11 +110,12 @@ impl Agent {
         version: String,
     ) -> Result<Self, AgentError> {
         let (cert, der) = key.tls_identity()?;
-        let tls = Arc::new(tls::client_config(cert, der, hub_pin, ALPN)?);
+        let tls = Arc::new(tls::client_config(cert, der, hub_pin.clone(), ALPN)?);
         Ok(Self {
             hub_address,
-            tls,
-            id: key.pin().agent_id(),
+            ident: std::sync::Mutex::new((tls, key.pin().agent_id())),
+            hub_pin,
+            key_path: None,
             version,
             enroll: None,
             files: Arc::new(Files::empty()),
@@ -139,8 +145,9 @@ impl Agent {
         )?);
         Ok(Self {
             hub_address: token.address.clone(),
-            tls,
-            id: key.pin().agent_id(),
+            ident: std::sync::Mutex::new((tls, key.pin().agent_id())),
+            hub_pin: token.hub_pin.clone(),
+            key_path: None,
             version,
             enroll: Some(token),
             files: Arc::new(Files::empty()),
@@ -148,8 +155,39 @@ impl Agent {
     }
 
     /// The agent ID derived from the key.
-    pub fn id(&self) -> &str {
-        &self.id
+    pub fn id(&self) -> String {
+        self.ident().1
+    }
+
+    fn ident(&self) -> (Arc<ClientConfig>, String) {
+        self.ident
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Lets the hub rotate this agent's key, stored at `path` (P4).
+    #[must_use]
+    pub fn with_key_path(mut self, path: std::path::PathBuf) -> Self {
+        self.key_path = Some(path);
+        self
+    }
+
+    /// Reloads the key from its file after a rotation and rebuilds the
+    /// pinned TLS identity.
+    fn reload_key(&self) -> Result<(), AgentError> {
+        let path = self
+            .key_path
+            .as_ref()
+            .ok_or(AgentError::Refused("no key path to reload".into()))?;
+        let key = NodeKey::load_file(path)?;
+        let (cert, der) = key.tls_identity()?;
+        let tls = Arc::new(tls::client_config(cert, der, self.hub_pin.clone(), ALPN)?);
+        *self
+            .ident
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (tls, key.pin().agent_id());
+        Ok(())
     }
 
     /// Keeps a session to the CP until `cancel` fires or the hub revokes
@@ -166,6 +204,16 @@ impl Agent {
             if matches!(res, Err(AgentError::Revoked)) {
                 tracing::warn!("revoked by the control plane; not reconnecting");
                 return Stopped::Revoked;
+            }
+            if matches!(res, Err(AgentError::Rotated)) {
+                match self.reload_key() {
+                    Ok(()) => {
+                        tracing::warn!(agent = %self.id(), "key rotated; reconnecting with it");
+                        backoff = BACKOFF_MIN;
+                        continue;
+                    }
+                    Err(e) => tracing::error!(error = %e, "key rotated but could not be reloaded"),
+                }
             }
             if start.elapsed() > BACKOFF_MAX {
                 backoff = BACKOFF_MIN;
@@ -192,6 +240,7 @@ impl Agent {
         match self.connection(cancel).await? {
             Ended::Cancelled => Ok(()),
             Ended::Event(Event::Revoked) => Err(AgentError::Revoked),
+            Ended::Event(Event::Rotated) => Err(AgentError::Rotated),
             // A session service never emits enrollment results.
             Ended::Event(Event::EnrollResult { .. }) => Err(AgentError::Closed),
         }
@@ -213,21 +262,22 @@ impl Agent {
                 accepted: true,
                 agent_id,
                 ..
-            }) if agent_id == self.id => Ok(()),
+            }) if agent_id == self.id() => Ok(()),
             Ended::Event(Event::EnrollResult {
                 accepted: true,
                 agent_id,
                 ..
             }) => Err(AgentError::WrongId {
                 got: agent_id,
-                want: self.id.clone(),
+                want: self.id(),
             }),
             Ended::Event(Event::EnrollResult { reason, .. }) => Err(AgentError::Refused(reason)),
-            Ended::Event(Event::Revoked) => Err(AgentError::Closed),
+            Ended::Event(Event::Revoked | Event::Rotated) => Err(AgentError::Closed),
         }
     }
 
     async fn connection(&self, cancel: &CancellationToken) -> Result<Ended, AgentError> {
+        let (tls, id) = self.ident();
         let tcp = tokio::select! {
             () = cancel.cancelled() => return Ok(Ended::Cancelled),
             r = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(&self.hub_address)) => {
@@ -240,7 +290,7 @@ impl Agent {
             .map_err(|e| rustls::Error::General(e.to_string()))?;
         let stream = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            TlsConnector::from(self.tls.clone()).connect(name, tcp),
+            TlsConnector::from(tls).connect(name, tcp),
         )
         .await
         .map_err(|_| AgentError::Timeout("tls handshake"))??;
@@ -255,9 +305,12 @@ impl Agent {
         tracing::info!(hub = %self.hub_address, enrolling = self.enroll.is_some(), "connected to control plane");
 
         let (tx, mut rx) = mpsc::channel(4);
-        let mut svc = AgentService::new(self.id.clone(), self.version.clone())
+        let mut svc = AgentService::new(id, self.version.clone())
             .with_events(tx)
             .with_files(self.files.clone());
+        if let Some(p) = &self.key_path {
+            svc = svc.with_key_path(p.clone());
+        }
         if let Some(token) = &self.enroll {
             svc = svc.enrolling(token.clone());
         }

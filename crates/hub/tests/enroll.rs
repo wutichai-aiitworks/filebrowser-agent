@@ -27,6 +27,7 @@ async fn start(allow: &str) -> (Arc<Hub>, String) {
         registry: Arc::new(Registry::memory()),
         allow: vec![allow.parse::<IpNet>().unwrap()],
         max_handshakes: 0,
+        per_ip_per_min: 0,
         heartbeat: Some(Duration::from_secs(1)),
     })
     .unwrap();

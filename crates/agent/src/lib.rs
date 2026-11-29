@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod config;
 pub mod files;
+pub mod sandbox;
 pub mod service;
 pub mod write;
 

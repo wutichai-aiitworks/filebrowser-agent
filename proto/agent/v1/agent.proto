@@ -73,6 +73,15 @@ service Agent {
   rpc Rename(RenameRequest) returns (FileInfo);
   // Chmod sets permission bits 0-0777 on roots with `chmod = true`.
   rpc Chmod(ChmodRequest) returns (FileInfo);
+
+  // --- P4: key rotation (hub-initiated, crash-safe) -----------------------
+  // Rotate creates the next key beside the current one (or returns the one
+  // already pending, so retries are safe) and returns its pin. The hub
+  // records it, then calls RotateCommit with that pin: the agent replaces
+  // its key with the next one and reconnects with it. Until the hub sees
+  // the new key, both are admitted; afterwards the old one is retired.
+  rpc Rotate(RotateRequest) returns (RotateResponse);
+  rpc RotateCommit(RotateCommitRequest) returns (RotateCommitResponse);
 }
 
 message HelloRequest {
@@ -102,6 +111,9 @@ message Policy {
   uint64 max_bandwidth_bps = 3;
   uint32 rpc_timeout_secs = 4;
   repeated string deny_globs = 5;
+  // P4: what confines the agent process, e.g. "landlock (abi 6, full)" or
+  // "none: …" (reduced isolation). Display only.
+  string isolation = 6;
 }
 
 message RootInfo {
@@ -243,3 +255,17 @@ message ChmodRequest {
   // 0-0777; anything above (setuid, setgid, sticky) is refused.
   uint32 mode = 2;
 }
+
+message RotateRequest {}
+
+message RotateResponse {
+  string next_pin = 1;
+}
+
+message RotateCommitRequest {
+  // Must equal the pending next key's pin (FAILED_PRECONDITION otherwise,
+  // e.g. after the agent lost it; the hub then abandons the rotation).
+  string next_pin = 1;
+}
+
+message RotateCommitResponse {}

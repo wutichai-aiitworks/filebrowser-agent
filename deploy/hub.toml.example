@@ -11,6 +11,7 @@ allow  = ["10.8.0.0/24"]            # agent source prefixes, checked before TLS;
 state = "/var/lib/fbhub/state.json"
 
 # max_handshakes = 32   # concurrent in-flight handshakes
+# handshakes_per_ip_per_min = 10   # per source IP, checked before any TLS byte
 # heartbeat_secs = 15   # a session silent for 3 intervals is closed
 
 [control]

@@ -41,7 +41,7 @@ use crate::h2::{self, H2Channel};
 use crate::pb::agent::agent_client::AgentClient;
 use crate::pb::agent::{
     EnrollRequest, EnrollResultRequest, HeartbeatRequest, HelloRequest, HelloResponse,
-    RevokeRequest,
+    RevokeRequest, RotateCommitRequest, RotateRequest,
 };
 use crate::registry::{AgentRecord, Redeem, Registry, RegistryError};
 
@@ -68,6 +68,9 @@ pub struct HubConfig {
     pub allow: Vec<IpNet>,
     /// Bound on concurrent handshakes; 0 means [`DEFAULT_MAX_HANDSHAKES`].
     pub max_handshakes: usize,
+    /// Handshakes one source IP may start per minute; 0 means unlimited
+    /// (tests). `hub.toml` defaults to 10.
+    pub per_ip_per_min: u32,
     /// Heartbeat interval each session is watched at; `None` disables the
     /// watch (HTTP/2 keepalive still detects dead links).
     pub heartbeat: Option<Duration>,
@@ -110,6 +113,10 @@ pub enum HubError {
     Protocol(u32),
     #[error("agent claims id {claimed:?} but its key is {actual:?}")]
     Spoofed { claimed: String, actual: String },
+    #[error("agent {0} is not connected; key rotation needs a live session")]
+    Offline(String),
+    #[error("rotation: {0}")]
+    Rotation(String),
 }
 
 fn now_ms() -> i64 {
@@ -169,6 +176,7 @@ pub struct Hub {
     heartbeat: Option<Duration>,
     pin: Pin,
     handshakes: Arc<Semaphore>,
+    per_ip: RateLimit,
     live: Mutex<HashMap<String, Arc<Session>>>,
     shutdown: CancellationToken,
 }
@@ -199,6 +207,7 @@ impl Hub {
             heartbeat: cfg.heartbeat.map(|d| d.clamp(MIN_HEARTBEAT, MAX_HEARTBEAT)),
             pin: cfg.key.pin(),
             handshakes: Arc::new(Semaphore::new(max)),
+            per_ip: RateLimit::new(cfg.per_ip_per_min),
             live: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
         }))
@@ -239,6 +248,10 @@ impl Hub {
             if !self.allowed(remote.ip()) {
                 tracing::warn!(remote = %remote, "agent connection refused: source not allowed");
                 continue; // dropping `tcp` closes it before any TLS byte
+            }
+            if !self.per_ip.admit(remote.ip(), std::time::Instant::now()) {
+                tracing::warn!(remote = %remote, "agent connection refused: handshake rate limit");
+                continue; // closed before any TLS byte
             }
             let Ok(permit) = self.handshakes.clone().try_acquire_owned() else {
                 tracing::warn!(remote = %remote, "agent connection refused: too many handshakes");
@@ -331,6 +344,18 @@ impl Hub {
             let res = self.enroll(&mut client, &pin, &hello, remote).await;
             close.cancel();
             return res.map(|()| None);
+        }
+        // P4: the agent's first session with its next key finishes the
+        // rotation (its record takes the new key and ID).
+        match self.registry.complete_rotation(&pin) {
+            Ok(Some(rec)) => {
+                tracing::warn!(agent = %rec.agent_id, name = %rec.name, "key rotation completed")
+            }
+            Ok(None) => {}
+            Err(e) => {
+                close.cancel();
+                return Err(e.into());
+            }
         }
         Ok(Some(Arc::new(Session {
             agent_id: id,
@@ -438,6 +463,17 @@ impl Hub {
             }
             tracing::info!(agent = %watched.agent_id, "agent disconnected");
         });
+        // P4: a rotation the agent hasn't finished (it went offline before
+        // the commit, or the commit was lost) resumes on reconnect.
+        if let Some((agent_id, next)) = self.registry.pending_rotation(&s.pin) {
+            let (hub, sess) = (Arc::clone(self), s.clone());
+            tokio::spawn(async move {
+                tracing::warn!(agent = %agent_id, "resuming key rotation");
+                if let Err(e) = hub.commit_rotation(&sess, &agent_id, &next).await {
+                    tracing::warn!(agent = %agent_id, error = %e, "key rotation not resumed");
+                }
+            });
+        }
         if let Some(period) = self.heartbeat {
             tokio::spawn(watch_heartbeat(s, period));
         }
@@ -516,6 +552,67 @@ impl Hub {
         Ok((rec, true))
     }
 
+    /// P4: rotates `agent_id`'s key. The agent creates its next key, fbhub
+    /// records it (both admitted), then tells the agent to switch; the
+    /// agent reconnects with the new key, which completes the rotation in
+    /// [`Hub::open`]. Returns the new pin; `completed` says whether the
+    /// agent reconnected within `wait`.
+    pub async fn rotate(&self, agent_id: &str, wait: Duration) -> Result<(Pin, bool), HubError> {
+        let s = self
+            .session(agent_id)
+            .ok_or_else(|| HubError::Offline(agent_id.to_string()))?;
+        let mut c = s.client();
+        let next = tokio::time::timeout(RPC_TIMEOUT, c.rotate(RotateRequest {}))
+            .await
+            .map_err(|_| HubError::Timeout("rotate"))??
+            .into_inner()
+            .next_pin;
+        let next = Pin::parse(&next)
+            .map_err(|_| HubError::Rotation("agent sent a malformed key pin".into()))?;
+        if next == s.pin {
+            return Err(HubError::Rotation("agent offered its current key".into()));
+        }
+        self.registry.begin_rotation(agent_id, &next)?;
+        tracing::warn!(agent = %agent_id, next = %next, "key rotation started");
+        self.commit_rotation(&s, agent_id, &next).await?;
+        let new_id = next.agent_id();
+        let deadline = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < deadline {
+            if self.session(&new_id).is_some() {
+                return Ok((next, true));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok((next, false))
+    }
+
+    /// Tells the agent to switch to `next`. If it no longer has that key
+    /// (FAILED_PRECONDITION), the rotation is abandoned and the old key
+    /// stays valid.
+    async fn commit_rotation(
+        &self,
+        s: &Session,
+        agent_id: &str,
+        next: &Pin,
+    ) -> Result<(), HubError> {
+        let mut c = s.client();
+        let req = RotateCommitRequest {
+            next_pin: next.to_string(),
+        };
+        match tokio::time::timeout(RPC_TIMEOUT, c.rotate_commit(req)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(st)) if st.code() == tonic::Code::FailedPrecondition => {
+                self.registry.abort_rotation(agent_id)?;
+                tracing::warn!(agent = %agent_id, reason = %st.message(), "key rotation abandoned");
+                Err(HubError::Rotation(format!("abandoned: {}", st.message())))
+            }
+            // Lost on the way: the agent either switched (and reconnects
+            // with the new key) or didn't (and this resumes on reconnect).
+            Ok(Err(st)) => Err(HubError::Hello(st)),
+            Err(_) => Err(HubError::Timeout("rotate commit")),
+        }
+    }
+
     /// Stops every `serve` loop and ends every session. Idempotent.
     pub fn close(&self) {
         self.shutdown.cancel();
@@ -523,6 +620,46 @@ impl Hub {
         for s in live.values() {
             s.close();
         }
+    }
+}
+
+/// Window of the per-IP handshake limit.
+pub const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Sources tracked before stale windows are pruned.
+const RATE_TRACKED: usize = 4096;
+
+/// A fixed-window count of handshakes per source IP.
+struct RateLimit {
+    per_window: u32,
+    seen: Mutex<HashMap<IpAddr, (std::time::Instant, u32)>>,
+}
+
+impl RateLimit {
+    fn new(per_window: u32) -> Self {
+        Self {
+            per_window,
+            seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Counts one handshake from `ip`; false once its window is full.
+    fn admit(&self, ip: IpAddr, now: std::time::Instant) -> bool {
+        if self.per_window == 0 {
+            return true;
+        }
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() >= RATE_TRACKED {
+            seen.retain(|_, (start, _)| now.duration_since(*start) < RATE_WINDOW);
+        }
+        let e = seen.entry(ip).or_insert((now, 0));
+        if now.duration_since(e.0) >= RATE_WINDOW {
+            *e = (now, 0);
+        }
+        if e.1 >= self.per_window {
+            return false;
+        }
+        e.1 += 1;
+        true
     }
 }
 
@@ -582,6 +719,7 @@ mod tests {
             registry: Arc::new(Registry::memory()),
             allow: allow.iter().map(|s| s.parse().unwrap()).collect(),
             max_handshakes: 0,
+            per_ip_per_min: 0,
             heartbeat: Some(Duration::ZERO),
         })
     }
@@ -608,6 +746,26 @@ mod tests {
         assert!(!h.allowed("10.9.0.1".parse().unwrap()));
         assert!(!h.allowed("127.0.0.1".parse().unwrap()));
         assert!(!h.allowed("::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn per_ip_rate_limit() {
+        let r = RateLimit::new(3);
+        let t0 = std::time::Instant::now();
+        let (a, b): (IpAddr, IpAddr) = ("10.8.0.7".parse().unwrap(), "10.8.0.8".parse().unwrap());
+        assert!((0..3).all(|_| r.admit(a, t0)));
+        assert!(!r.admit(a, t0), "fourth in the window");
+        assert!(r.admit(b, t0), "other sources keep their own count");
+        assert!(!r.admit(a, t0 + Duration::from_secs(59)));
+        assert!(r.admit(a, t0 + RATE_WINDOW), "a new window");
+        assert!(RateLimit::new(0).admit(a, t0), "0 = unlimited");
+        // Pruning keeps memory bounded under a spray of sources.
+        let big = RateLimit::new(1);
+        for i in 0..(RATE_TRACKED as u32 + 10) {
+            big.admit(IpAddr::from(i.to_be_bytes()), t0);
+        }
+        big.admit(a, t0 + RATE_WINDOW);
+        assert!(big.seen.lock().unwrap().len() <= RATE_TRACKED + 10);
     }
 
     #[test]

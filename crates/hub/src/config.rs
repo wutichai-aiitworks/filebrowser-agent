@@ -7,6 +7,7 @@
 //! allow  = ["10.8.0.0/24"]          # agent source prefixes; no /0
 //! state  = "/var/lib/fbhub/state.json"  # enrollment registry (fbhub-owned, 0600)
 //! # max_handshakes = 32
+//! # handshakes_per_ip_per_min = 10   # P4; checked before any TLS byte
 //! # heartbeat_secs = 15
 //!
 //! [control]
@@ -52,6 +53,7 @@ struct Raw {
     allow: Vec<String>,
     state: PathBuf,
     max_handshakes: Option<u64>,
+    handshakes_per_ip_per_min: Option<u64>,
     heartbeat_secs: Option<u64>,
     control: RawControl,
 }
@@ -72,6 +74,8 @@ pub struct Config {
     /// The enrollment registry file.
     pub state: PathBuf,
     pub max_handshakes: usize,
+    /// Handshakes one source IP may start per minute.
+    pub per_ip_per_min: u32,
     pub heartbeat: Duration,
     pub control: ControlConfig,
 }
@@ -123,6 +127,13 @@ impl Config {
             return Err(ConfigError::NoUids);
         }
         let max_handshakes = ranged("max_handshakes", raw.max_handshakes, 32, 1, 1024)?;
+        let per_ip = ranged(
+            "handshakes_per_ip_per_min",
+            raw.handshakes_per_ip_per_min,
+            10,
+            1,
+            600,
+        )?;
         let heartbeat = ranged("heartbeat_secs", raw.heartbeat_secs, 15, 1, 60)?;
         Ok(Self {
             key: raw.key,
@@ -130,6 +141,7 @@ impl Config {
             allow,
             state: raw.state,
             max_handshakes: usize::try_from(max_handshakes).unwrap_or(32),
+            per_ip_per_min: u32::try_from(per_ip).unwrap_or(10),
             heartbeat: Duration::from_secs(heartbeat),
             control: ControlConfig {
                 socket: raw.control.socket,
@@ -154,6 +166,7 @@ mod tests {
         assert_eq!(c.allow, vec!["10.8.0.0/24".parse::<IpNet>().unwrap()]);
         assert_eq!(c.state, PathBuf::from("/var/lib/fbhub/state.json"));
         assert_eq!(c.max_handshakes, 32);
+        assert_eq!(c.per_ip_per_min, 10);
         assert_eq!(c.heartbeat, Duration::from_secs(15));
         assert_eq!(c.control.allow_uids, vec![998]);
     }
@@ -184,6 +197,7 @@ mod tests {
             ("heartbeat 0", format!("heartbeat_secs = 0\n{good}")),
             ("heartbeat 61", format!("heartbeat_secs = 61\n{good}")),
             ("handshakes 0", format!("max_handshakes = 0\n{good}")),
+            ("per ip 0", format!("handshakes_per_ip_per_min = 0\n{good}")),
             ("empty", String::new()),
         ] {
             assert!(Config::parse(&text).is_err(), "{name} accepted");

@@ -60,7 +60,20 @@ pub struct AgentRecord {
     pub created_unix_ms: i64,
     pub approved_unix_ms: i64,
     pub revoked_unix_ms: i64,
+    /// P4: the key the agent is rotating to, between `begin_rotation` and
+    /// the agent's first connection with it. Admitted like `pin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_pin: Option<String>,
+    /// When the key last rotated (0 = never).
+    #[serde(default)]
+    pub rotated_unix_ms: i64,
+    /// Keys this agent rotated away from: known, never admitted again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_pins: Vec<String>,
 }
+
+/// Retired keys kept per agent.
+pub const MAX_RETIRED_PINS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +144,10 @@ pub enum RegistryError {
     AlreadyRevoked(String),
     #[error("fingerprint does not match agent {0}; compare it on the target again")]
     WrongPin(String),
+    #[error("agent {0} is {1:?}; only an active agent can rotate its key")]
+    NotActive(String, AgentState),
+    #[error("that key is already known to fbhub")]
+    KeyInUse,
     #[error(transparent)]
     Token(#[from] EnrollError),
     #[error("{0} is readable or writable by group/other; chmod 600")]
@@ -319,14 +336,25 @@ impl Registry {
         Ok(out)
     }
 
+    /// The record that knows `pin`: as its key, its next key, or a key it
+    /// retired.
     fn find<'a>(st: &'a State, pin: &Pin) -> Option<&'a AgentRecord> {
         let text = pin.to_string();
-        st.agents.iter().find(|a| a.pin == text)
+        st.agents.iter().find(|a| {
+            a.pin == text || a.next_pin.as_deref() == Some(&text) || a.retired_pins.contains(&text)
+        })
     }
 
-    /// Whether `pin` belongs to an active agent.
+    /// Whether `pin` may hold a session: the key, or the next key, of an
+    /// active agent. Retired keys never.
+    fn usable(a: &AgentRecord, pin: &Pin) -> bool {
+        let text = pin.to_string();
+        a.state == AgentState::Active && (a.pin == text || a.next_pin.as_deref() == Some(&text))
+    }
+
+    /// Whether `pin` belongs to an active agent (as its key or next key).
     pub fn is_active(&self, pin: &Pin) -> bool {
-        Self::find(&self.lock(), pin).is_some_and(|a| a.state == AgentState::Active)
+        Self::find(&self.lock(), pin).is_some_and(|a| Self::usable(a, pin))
     }
 
     /// Whether any token is outstanding (the enrollment window is open).
@@ -341,7 +369,7 @@ impl Registry {
     pub fn admits(&self, pin: &Pin) -> bool {
         let st = self.lock();
         match Self::find(&st, pin) {
-            Some(a) => a.state == AgentState::Active,
+            Some(a) => Self::usable(a, pin),
             None => {
                 let now = now_ms();
                 st.tokens.iter().any(|t| t.expires_unix_ms > now)
@@ -456,6 +484,9 @@ impl Registry {
             created_unix_ms: now_ms(),
             approved_unix_ms: 0,
             revoked_unix_ms: 0,
+            next_pin: None,
+            rotated_unix_ms: 0,
+            retired_pins: Vec::new(),
         };
         let res: Result<Result<(), Refusal>, RegistryError> = self.mutate(|st| {
             if let Some(a) = Self::find(st, r.pin) {
@@ -516,7 +547,76 @@ impl Registry {
             }
             a.state = AgentState::Revoked;
             a.revoked_unix_ms = now_ms();
+            a.next_pin = None;
             Ok(a.clone())
+        })
+    }
+
+    /// P4: records `next` as the key active agent `agent_id` is rotating
+    /// to. Both keys are admitted until the agent connects with `next`.
+    pub fn begin_rotation(&self, agent_id: &str, next: &Pin) -> Result<AgentRecord, RegistryError> {
+        self.mutate(|st| {
+            if Self::find(st, next).is_some() {
+                return Err(RegistryError::KeyInUse);
+            }
+            let a = st
+                .agents
+                .iter_mut()
+                .find(|a| a.agent_id == agent_id)
+                .ok_or_else(|| RegistryError::UnknownAgent(agent_id.to_string()))?;
+            if a.state != AgentState::Active {
+                return Err(RegistryError::NotActive(agent_id.to_string(), a.state));
+            }
+            a.next_pin = Some(next.to_string());
+            Ok(a.clone())
+        })
+    }
+
+    /// The rotation `pin`'s agent still has to finish: `(agent_id, next)`
+    /// when `pin` is the current key of an active agent with a next key.
+    pub fn pending_rotation(&self, pin: &Pin) -> Option<(String, Pin)> {
+        let st = self.lock();
+        let a = Self::find(&st, pin)?;
+        let next = Pin::parse(a.next_pin.as_deref()?).ok()?;
+        (a.pin == pin.to_string() && a.state == AgentState::Active)
+            .then(|| (a.agent_id.clone(), next))
+    }
+
+    /// Called when an agent connects with `pin`: if it is an active agent's
+    /// next key, the rotation completes. The record takes the new key and
+    /// its ID; the old key is retired (refused from now on).
+    pub fn complete_rotation(&self, pin: &Pin) -> Result<Option<AgentRecord>, RegistryError> {
+        let text = pin.to_string();
+        let is_next =
+            |a: &AgentRecord| a.state == AgentState::Active && a.next_pin.as_deref() == Some(&text);
+        if !self.lock().agents.iter().any(is_next) {
+            return Ok(None);
+        }
+        self.mutate(|st| {
+            let Some(a) = st.agents.iter_mut().find(|a| is_next(a)) else {
+                return Ok(None);
+            };
+            let old = std::mem::replace(&mut a.pin, text.clone());
+            a.retired_pins.push(old);
+            let excess = a.retired_pins.len().saturating_sub(MAX_RETIRED_PINS);
+            a.retired_pins.drain(..excess);
+            a.agent_id = pin.agent_id();
+            a.next_pin = None;
+            a.rotated_unix_ms = now_ms();
+            Ok(Some(a.clone()))
+        })
+    }
+
+    /// Drops a pending rotation (the agent lost its next key). Reports
+    /// whether one was pending.
+    pub fn abort_rotation(&self, agent_id: &str) -> Result<bool, RegistryError> {
+        self.mutate(|st| {
+            Ok(st
+                .agents
+                .iter_mut()
+                .find(|a| a.agent_id == agent_id)
+                .and_then(|a| a.next_pin.take())
+                .is_some())
         })
     }
 
@@ -550,19 +650,38 @@ impl Registry {
 
 /// Load-time consistency: a corrupt or hand-edited store must not be able
 /// to smuggle in a malformed pin or a mismatched ID.
+/// One record: its pin matches its ID, and none of its keys (current,
+/// next, retired) appears twice in the registry.
+fn validate_agent(
+    a: &AgentRecord,
+    pins: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let pin = Pin::parse(&a.pin).map_err(|_| format!("agent {}: bad pin", a.agent_id))?;
+    if pin.agent_id() != a.agent_id {
+        return Err(format!("agent {}: id does not match its pin", a.agent_id));
+    }
+    if !pins.insert(a.pin.clone()) {
+        return Err(format!("agent {}: listed twice", a.agent_id));
+    }
+    for extra in a.next_pin.iter().chain(&a.retired_pins) {
+        Pin::parse(extra).map_err(|_| format!("agent {}: bad rotation pin", a.agent_id))?;
+        if !pins.insert(extra.clone()) {
+            return Err(format!("agent {}: a key is listed twice", a.agent_id));
+        }
+    }
+    if a.retired_pins.len() > MAX_RETIRED_PINS {
+        return Err(format!("agent {}: too many retired keys", a.agent_id));
+    }
+    Ok(())
+}
+
 fn validate(st: &State) -> Result<(), String> {
     if st.format != FORMAT {
         return Err(format!("unsupported format {}", st.format));
     }
     let mut pins = std::collections::HashSet::new();
     for a in &st.agents {
-        let pin = Pin::parse(&a.pin).map_err(|_| format!("agent {}: bad pin", a.agent_id))?;
-        if pin.agent_id() != a.agent_id {
-            return Err(format!("agent {}: id does not match its pin", a.agent_id));
-        }
-        if !pins.insert(a.pin.clone()) {
-            return Err(format!("agent {}: listed twice", a.agent_id));
-        }
+        validate_agent(a, &mut pins)?;
     }
     for t in &st.tokens {
         let ok = enroll::valid_token_id(&t.id)
@@ -746,6 +865,52 @@ mod tests {
     fn sanitizes_reported_host() {
         assert_eq!(sanitize("a\nb\u{1b}[31m"), "a?b?[31m");
         assert_eq!(sanitize(&"x".repeat(300)).len(), MAX_HOST_LEN);
+    }
+
+    #[test]
+    fn rotation_persists_and_old_files_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let reg = Registry::open(&path).unwrap();
+        let (old, next) = (
+            NodeKey::generate().unwrap().pin(),
+            NodeKey::generate().unwrap().pin(),
+        );
+        let i = reg.issue("a", "", TTL).unwrap();
+        reg.redeem(&redeem(&i, &old, "h")).unwrap();
+        reg.approve(&old.agent_id(), &old).unwrap();
+        reg.begin_rotation(&old.agent_id(), &next).unwrap();
+        let again = Registry::open(&path).unwrap();
+        assert_eq!(
+            again.pending_rotation(&old).map(|(_, p)| p),
+            Some(next.clone())
+        );
+        assert!(
+            again.is_active(&next) && again.is_active(&old),
+            "both admitted while pending"
+        );
+        let done = again.complete_rotation(&next).unwrap().unwrap();
+        assert_eq!(done.agent_id, next.agent_id());
+        let third = Registry::open(&path).unwrap();
+        assert!(third.is_active(&next) && !third.is_active(&old) && !third.admits(&old));
+        assert!(third.pending_rotation(&next).is_none());
+        // A P1-era record (no rotation fields) still loads.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for a in v["agents"].as_array_mut().unwrap() {
+            let o = a.as_object_mut().unwrap();
+            o.remove("rotated_unix_ms");
+            o.remove("retired_pins");
+        }
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(Registry::open(&path).unwrap().is_active(&next));
+        // Corrupt rotation data is refused on load.
+        v["agents"][0]["next_pin"] = serde_json::Value::String("sha256:nope".into());
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(matches!(
+            Registry::open(&path),
+            Err(RegistryError::Corrupt(..))
+        ));
     }
 
     #[test]

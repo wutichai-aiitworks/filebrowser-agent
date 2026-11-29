@@ -39,7 +39,8 @@ const DEFAULT_KEY: &str = "/var/lib/fbhub/hub.key";
 const DEFAULT_CONFIG: &str = "/etc/fbhub/hub.toml";
 const DEFAULT_SOCKET: &str = "/run/fbhub/control.sock";
 const USAGE: &str = "usage: fbhub <keygen|fingerprint|run|status|agents|disconnect ID|\
-                     token NAME|cancel-token ID|enrollments|approve ID FINGERPRINT|revoke ID|version> \
+                     token NAME|cancel-token ID|enrollments|approve ID FINGERPRINT|revoke ID|\
+                     ls ID PATH|mkdir ID PATH|rotate ID|version> \
                      [--key PATH | --config PATH | --socket PATH | --host NAME | --ttl SECS]";
 
 type Res = Result<(), Box<dyn std::error::Error>>;
@@ -110,6 +111,12 @@ enum Ctl {
     Enrollments,
     Approve(String, String),
     Revoke(String),
+    /// List an agent directory (operators, smoke tests).
+    Ls(String, String),
+    /// Create a directory on an agent's rw root.
+    Mkdir(String, String),
+    /// Rotate an agent's key (P4).
+    Rotate(String),
 }
 
 fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
@@ -134,6 +141,10 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
         "status" => (Ctl::Status, Args::parse(rest, 0, sock)?),
         "agents" => (Ctl::Agents, Args::parse(rest, 0, sock)?),
         "enrollments" => (Ctl::Enrollments, Args::parse(rest, 0, sock)?),
+        "rotate" => {
+            let a = Args::parse(rest, 1, sock)?;
+            (Ctl::Rotate(a.pos[0].clone()), a)
+        }
         "disconnect" | "cancel-token" | "revoke" => {
             let a = Args::parse(rest, 1, sock)?;
             let id = a.pos[0].clone();
@@ -141,6 +152,16 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
                 "disconnect" => Ctl::Disconnect(id),
                 "revoke" => Ctl::Revoke(id),
                 _ => Ctl::CancelToken(id),
+            };
+            (c, a)
+        }
+        "ls" | "mkdir" => {
+            let a = Args::parse(rest, 2, sock)?;
+            let (id, p) = (a.pos[0].clone(), a.pos[1].clone());
+            let c = if cmd == "ls" {
+                Ctl::Ls(id, p)
+            } else {
+                Ctl::Mkdir(id, p)
             };
             (c, a)
         }
@@ -209,9 +230,63 @@ fn client(ctl: Ctl, socket: &Path, out: &mut dyn Write) -> Res {
         let mut c = control::connect(socket).await?;
         match ctl {
             Ctl::Status | Ctl::Agents | Ctl::Disconnect(_) => sessions(&mut c, ctl, out).await,
+            Ctl::Ls(id, p) => list_dir(&mut c, id, p, out).await,
+            Ctl::Rotate(id) => {
+                let r = c
+                    .rotate_key(fbhub::pb::hub::RotateKeyRequest { agent_id: id })
+                    .await?
+                    .into_inner();
+                let state = if r.completed {
+                    "the agent reconnected with its new key"
+                } else {
+                    "pending: completes when the agent reconnects"
+                };
+                writeln!(
+                    out,
+                    "new agent id: {}\nfingerprint:  {}\n{state}",
+                    r.new_agent_id, r.new_pin
+                )?;
+                Ok(())
+            }
+            Ctl::Mkdir(id, p) => {
+                let i = c
+                    .mkdir_all(fbhub::pb::hub::FileRequest {
+                        agent_id: id,
+                        path: p.clone(),
+                    })
+                    .await?
+                    .into_inner();
+                writeln!(out, "created {p} ({:o})", i.mode)?;
+                Ok(())
+            }
             _ => enrollment(&mut c, ctl, out).await,
         }
     })
+}
+
+/// `ls`: one line per entry: kind, size, name.
+async fn list_dir(c: &mut Client, agent_id: String, path: String, out: &mut dyn Write) -> Res {
+    use fbhub::pb::hub::FileKind;
+    let req = fbhub::pb::hub::FileRequest { agent_id, path };
+    let mut st = c.read_dir(req).await?.into_inner();
+    while let Some(m) = st.message().await? {
+        for e in m.entries {
+            let k = match FileKind::try_from(e.kind) {
+                Ok(FileKind::Dir) => 'd',
+                Ok(FileKind::Symlink) => 'l',
+                Ok(FileKind::File) => '-',
+                _ => '?',
+            };
+            writeln!(out, "{k} {:>12} {}", e.size, e.name)?;
+        }
+        if m.truncated {
+            writeln!(out, "(truncated)")?;
+        }
+        if m.skipped > 0 {
+            writeln!(out, "({} entries skipped)", m.skipped)?;
+        }
+    }
+    Ok(())
 }
 
 /// Live-session commands.
@@ -340,6 +415,7 @@ fn run(config: &Path) -> Res {
         registry: registry.clone(),
         allow: cfg.allow,
         max_handshakes: cfg.max_handshakes,
+        per_ip_per_min: cfg.per_ip_per_min,
         heartbeat: Some(cfg.heartbeat),
     })?;
     runtime()?.block_on(async move {

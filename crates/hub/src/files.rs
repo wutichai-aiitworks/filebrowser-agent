@@ -183,6 +183,7 @@ pub fn policy(p: Option<&ap::Policy>) -> Option<hp::Policy> {
         max_bandwidth_bps: p.max_bandwidth_bps,
         rpc_timeout_secs: p.rpc_timeout_secs,
         deny_globs: p.deny_globs.iter().take(256).map(|g| cut(g)).collect(),
+        isolation: cut(&p.isolation),
     })
 }
 

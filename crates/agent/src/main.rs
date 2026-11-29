@@ -21,6 +21,7 @@ use filebrowser_agent::agent::{Agent, Stopped};
 use filebrowser_agent::config::Config;
 use filebrowser_agent::files::Files;
 use filebrowser_agent::identity::NodeKey;
+use filebrowser_agent::sandbox;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_KEY: &str = "/var/lib/filebrowser-agent/agent.key";
@@ -278,7 +279,11 @@ fn run(config: &Path) -> Res {
     let cfg = Config::load(config)?;
     let key = NodeKey::load_file(&cfg.key)?;
     // Refuse to start on a dangerous or unreadable root, before connecting.
-    let files = std::sync::Arc::new(Files::load(&cfg.policy, &[cfg.key.as_path(), config])?);
+    let mut files = Files::load(&cfg.policy, &[cfg.key.as_path(), config])?;
+    // Sandbox before any thread exists: the runtime's workers inherit it.
+    let iso = sandbox::apply(&cfg, config, &files)?;
+    files.set_isolation(iso.summary.clone());
+    let files = std::sync::Arc::new(files);
     tracing_subscriber::fmt()
         .json()
         .with_writer(std::io::stderr)
@@ -290,10 +295,16 @@ fn run(config: &Path) -> Res {
         &key,
         filebrowser_agent::VERSION.to_string(),
     )?
-    .with_files(files.clone());
+    .with_files(files.clone())
+    .with_key_path(cfg.key.clone());
     drop(key); // the TLS config holds what it needs
     for r in &files.policy().roots {
         tracing::info!(root = %r.name, path = %r.path, mode = %r.mode, "exporting");
+    }
+    if iso.enforced {
+        tracing::info!(isolation = %iso.summary, "sandboxed");
+    } else {
+        tracing::warn!(isolation = %iso.summary, "reduced isolation: running without Landlock");
     }
     let stopped = runtime()?.block_on(async move {
         let cancel = CancellationToken::new();

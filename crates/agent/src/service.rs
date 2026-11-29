@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest;
 use fbagent_core::enroll::EnrollToken;
+use fbagent_core::identity::NodeKey;
 use fbagent_core::limits::MAX_CHUNK_BYTES;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -28,7 +29,8 @@ use pb::{
     ChmodRequest, DirChunk, EnrollRequest, EnrollResponse, EnrollResultRequest,
     EnrollResultResponse, FileInfo, HeartbeatEvent, HeartbeatRequest, HelloRequest, HelloResponse,
     OpenChunk, OpenRequest, OpenTrailer, PathRequest, PutMsg, PutTrailer, RealPathResponse,
-    RenameRequest, RevokeRequest, RevokeResponse, open_chunk,
+    RenameRequest, RevokeRequest, RevokeResponse, RotateCommitRequest, RotateCommitResponse,
+    RotateRequest, RotateResponse, open_chunk,
 };
 
 use crate::files::{self, Files, FsError};
@@ -55,6 +57,8 @@ fn now_ms() -> i64 {
 pub enum Event {
     /// The hub revoked this agent.
     Revoked,
+    /// P4: the key was replaced; reconnect with the new one.
+    Rotated,
     /// The hub's answer to an enrollment.
     EnrollResult {
         accepted: bool,
@@ -80,6 +84,8 @@ pub struct AgentService {
     mode: Mode,
     events: Option<mpsc::Sender<Event>>,
     files: Arc<Files>,
+    /// Where the key lives, for rotation (P4).
+    key_path: Option<std::path::PathBuf>,
 }
 
 impl AgentService {
@@ -91,7 +97,27 @@ impl AgentService {
             mode: Mode::Session,
             events: None,
             files: Arc::new(Files::empty()),
+            key_path: None,
         }
+    }
+
+    /// Allows key rotation of the key stored at `path`.
+    #[must_use]
+    pub fn with_key_path(mut self, path: std::path::PathBuf) -> Self {
+        self.key_path = Some(path);
+        self
+    }
+
+    /// The key path and its pending-next path, on session connections.
+    fn rotation_paths(&self) -> Result<(std::path::PathBuf, std::path::PathBuf), Status> {
+        if matches!(self.mode, Mode::Enroll(_)) {
+            return Err(Status::failed_precondition("not enrolled yet"));
+        }
+        let key = self
+            .key_path
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("this agent can't rotate its key"))?;
+        Ok((key.clone(), next_key_path(&key)))
     }
 
     /// Serves file RPCs from `files` (sessions only).
@@ -178,6 +204,13 @@ impl AgentService {
         a.audit.done(&p, outcome(&res), 0);
         res.map(Response::new)
     }
+}
+
+/// Where a pending next key is kept: beside the key, `<key>.next`.
+pub fn next_key_path(key: &std::path::Path) -> std::path::PathBuf {
+    let mut s = key.as_os_str().to_owned();
+    s.push(".next");
+    s.into()
 }
 
 /// What the async side of a Put hands the blocking writer.
@@ -652,6 +685,50 @@ impl Agent for AgentService {
             |f, m| f.chmod(&m.path, m.mode),
         )
         .await
+    }
+
+    /// P4: creates the next key (or returns the pending one) and its pin.
+    async fn rotate(&self, _: Request<RotateRequest>) -> Result<Response<RotateResponse>, Status> {
+        let (_, next) = self.rotation_paths()?;
+        let key = match NodeKey::load_file(&next) {
+            Ok(k) => k,
+            Err(_) => {
+                let _ = std::fs::remove_file(&next); // unreadable leftovers
+                let k = NodeKey::generate()
+                    .map_err(|_| Status::internal("could not generate a key"))?;
+                k.write_file(&next)
+                    .map_err(|e| Status::internal(format!("could not store the next key: {e}")))?;
+                k
+            }
+        };
+        tracing::warn!(rpc = "Rotate", next = %key.pin(), "next key ready");
+        Ok(Response::new(RotateResponse {
+            next_pin: key.pin().to_string(),
+        }))
+    }
+
+    /// P4: replaces the key with the pending next key whose pin the hub
+    /// recorded, then reconnects with it.
+    async fn rotate_commit(
+        &self,
+        req: Request<RotateCommitRequest>,
+    ) -> Result<Response<RotateCommitResponse>, Status> {
+        let (key, next) = self.rotation_paths()?;
+        let pending = NodeKey::load_file(&next)
+            .map_err(|_| Status::failed_precondition("no pending next key"))?;
+        if pending.pin().to_string() != req.get_ref().next_pin {
+            return Err(Status::failed_precondition(
+                "the pending key does not match",
+            ));
+        }
+        std::fs::rename(&next, &key)
+            .map_err(|e| Status::internal(format!("could not replace the key: {e}")))?;
+        if let Some(dir) = key.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        tracing::warn!(rpc = "RotateCommit", key = %pending.pin(), "key rotated");
+        self.emit(Event::Rotated);
+        Ok(Response::new(RotateCommitResponse {}))
     }
 }
 

@@ -76,6 +76,13 @@ service Hub {
   rpc MkdirAll(FileRequest) returns (FileInfo);
   rpc Rename(RenameFileRequest) returns (FileInfo);
   rpc Chmod(ChmodFileRequest) returns (FileInfo);
+
+  // --- P4 --------------------------------------------------------------
+  // RotateKey has a connected, active agent replace its key. The agent's ID
+  // changes with its key (IDs are derived from keys); the record keeps its
+  // name and history, and the old key is refused once the agent has
+  // reconnected with the new one. UNAVAILABLE if the agent is offline.
+  rpc RotateKey(RotateKeyRequest) returns (RotateKeyResponse);
 }
 
 message StatusRequest {}
@@ -111,6 +118,8 @@ message Policy {
   uint64 max_bandwidth_bps = 3;
   uint32 rpc_timeout_secs = 4;
   repeated string deny_globs = 5;
+  // What confines the agent process ("landlock (…)" or "none: …").
+  string isolation = 6;
 }
 
 message RootInfo {
@@ -180,6 +189,10 @@ message Enrollment {
   int64 approved_unix_ms = 9;
   int64 revoked_unix_ms = 10;
   bool connected = 11;
+  // P4: when the key last rotated (0 = never), and whether a rotation is
+  // waiting for the agent to reconnect with its new key.
+  int64 rotated_unix_ms = 12;
+  bool rotation_pending = 13;
 }
 
 message TokenInfo {
@@ -302,4 +315,18 @@ message ChmodFileRequest {
   string agent_id = 1;
   string path = 2;
   uint32 mode = 3;
+}
+
+message RotateKeyRequest {
+  string agent_id = 1;
+}
+
+message RotateKeyResponse {
+  // The agent's ID and fingerprint after the rotation.
+  string new_agent_id = 1;
+  string new_pin = 2;
+  // True once the agent has reconnected with the new key (usually within
+  // a second); false while it is still pending (fbhub finishes it when
+  // the agent next connects).
+  bool completed = 3;
 }
