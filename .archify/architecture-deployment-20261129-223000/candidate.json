@@ -9,7 +9,7 @@
   "repository": {
    "url": "git@github-aiitworks:wutichai-aiitworks/filebrowser-agent.git",
    "link_mode": "local-only",
-   "revision": "2ebfb81bb028409ce35ccda7479e4f0492b79065"
+   "revision": "15643e96ec17e248be9ee50ead373fde892274ba"
   }
  },
  "layout": {
@@ -34,7 +34,7 @@
     {
      "path": "proto/hub/v1/hub.proto",
      "line": 1,
-     "end_line": 79,
+     "end_line": 86,
      "label": "fbhub.v1.Hub service"
     }
    ]
@@ -48,14 +48,14 @@
    "sources": [
     {
      "path": "crates/hub/src/main.rs",
-     "line": 115,
-     "end_line": 169,
+     "line": 122,
+     "end_line": 190,
      "label": "dispatch"
     },
     {
      "path": "crates/hub/src/main.rs",
-     "line": 207,
-     "end_line": 327,
+     "line": 228,
+     "end_line": 402,
      "label": "control API client"
     }
    ]
@@ -70,14 +70,14 @@
    "sources": [
     {
      "path": "crates/hub/src/control.rs",
-     "line": 76,
-     "end_line": 103,
+     "line": 79,
+     "end_line": 106,
      "label": "bind: dir + socket checks"
     },
     {
      "path": "crates/hub/src/control.rs",
-     "line": 107,
-     "end_line": 155,
+     "line": 110,
+     "end_line": 158,
      "label": "serve: peer_cred uid check"
     }
    ]
@@ -88,24 +88,24 @@
    "label": "fbhub (Rust)",
    "sublabel": "agent listener · sessions · enrollment · file forwarder",
    "tag": "CP host · user fbhub",
-   "explanation": "Accepts agent connections on the WireGuard address only. Order: source prefix before TLS, handshake cap, TLS 1.3 mTLS with pin + possession, ALPN decides session vs enrollment, Hello must match the key. It is the HTTP/2 client on the connection the agent dialled. P2: file RPCs on the control API are forwarded to exactly one agent session; every answer is re-validated (names, kinds, RealPath root, listing cap, chunk sizes, announced length, recomputed SHA-256 trailer) and refused with DATA_LOSS on mismatch. Each op logs an agent-op audit line.",
+   "explanation": "Accepts agent connections on the WireGuard address only. Order: source prefix before TLS, handshake cap, TLS 1.3 mTLS with pin + possession, ALPN decides session vs enrollment, Hello must match the key. It is the HTTP/2 client on the connection the agent dialled. P2: file RPCs on the control API are forwarded to exactly one agent session; every answer is re-validated (names, kinds, RealPath root, listing cap, chunk sizes, announced length, recomputed SHA-256 trailer) and refused with DATA_LOSS on mismatch. Each op logs an agent-op audit line. P4: per-IP handshake limit before TLS; crash-safe agent key rotation (old keys retired); hardened unit scored 1.2.",
    "sources": [
     {
      "path": "crates/hub/src/hub.rs",
-     "line": 218,
-     "end_line": 260,
+     "line": 227,
+     "end_line": 273,
      "label": "serve: allow + handshake cap"
     },
     {
      "path": "crates/hub/src/hub.rs",
-     "line": 272,
-     "end_line": 348,
+     "line": 285,
+     "end_line": 373,
      "label": "open: TLS, ALPN, Hello"
     },
     {
      "path": "crates/hub/src/files.rs",
-     "line": 467,
-     "end_line": 564,
+     "line": 468,
+     "end_line": 565,
      "label": "Open forwarding + checks"
     }
    ]
@@ -120,20 +120,20 @@
    "sources": [
     {
      "path": "crates/hub/src/registry.rs",
-     "line": 223,
-     "end_line": 253,
+     "line": 240,
+     "end_line": 270,
      "label": "open + permission checks"
     },
     {
      "path": "crates/hub/src/registry.rs",
-     "line": 261,
-     "end_line": 291,
+     "line": 278,
+     "end_line": 308,
      "label": "atomic save"
     },
     {
      "path": "crates/hub/src/registry.rs",
-     "line": 414,
-     "end_line": 483,
+     "line": 442,
+     "end_line": 514,
      "label": "redeem: burn first"
     }
    ]
@@ -153,8 +153,8 @@
     },
     {
      "path": "crates/hub/src/main.rs",
-     "line": 329,
-     "end_line": 367,
+     "line": 404,
+     "end_line": 443,
      "label": "run: load key + registry"
     }
    ]
@@ -168,8 +168,8 @@
    "sources": [
     {
      "path": "crates/hub/src/config.rs",
-     "line": 101,
-     "end_line": 140,
+     "line": 105,
+     "end_line": 152,
      "label": "listen/allow validation"
     }
    ]
@@ -178,26 +178,26 @@
    "id": "agent",
    "type": "backend",
    "label": "filebrowser-agent (Rust)",
-   "sublabel": "dials out · HTTP/2 server only",
+   "sublabel": "dials out · Landlock-sandboxed",
    "tag": "target server × N · user fbagent",
-   "explanation": "Never listens. Dials fbhub, pins its key, then serves fbagent.v1.Agent as the HTTP/2 server on that connection, so it cannot start a request to the hub. On Revoke it deletes its key and exits 3; systemd does not restart it. P2: serves Stat, Lstat, RealPath, ReadDir and Open on session connections only, within max_streams, deadlines and a shared bandwidth cap.",
+   "explanation": "Never listens. Dials fbhub, pins its key, then serves fbagent.v1.Agent as the HTTP/2 server on that connection, so it cannot start a request to the hub. On Revoke it deletes its key and exits 3; systemd does not restart it. P2: serves Stat, Lstat, RealPath, ReadDir and Open on session connections only, within max_streams, deadlines and a shared bandwidth cap. P4: before its runtime starts it confines itself with Landlock (roots through the jail's handles, key dir, config read-only, TCP to the hub's port only) and runs under a hardened unit scored 1.1 by systemd-analyze. Its key can be rotated without re-enrolling.",
    "sources": [
     {
      "path": "crates/agent/src/agent.rs",
-     "line": 158,
-     "end_line": 189,
+     "line": 196,
+     "end_line": 237,
      "label": "run: backoff, stop on Revoke"
     },
     {
      "path": "crates/agent/src/agent.rs",
-     "line": 230,
-     "end_line": 289,
+     "line": 279,
+     "end_line": 342,
      "label": "connection: TLS + serve"
     },
     {
      "path": "crates/agent/src/service.rs",
-     "line": 512,
-     "end_line": 576,
+     "line": 545,
+     "end_line": 609,
      "label": "Open: chunks + SHA-256 trailer"
     }
    ]
@@ -212,20 +212,20 @@
    "sources": [
     {
      "path": "crates/agent/src/main.rs",
-     "line": 213,
-     "end_line": 275,
+     "line": 214,
+     "end_line": 276,
      "label": "enroll: key + config"
     },
     {
      "path": "crates/agent/src/config.rs",
-     "line": 187,
-     "end_line": 216,
+     "line": 210,
+     "end_line": 240,
      "label": "config load/parse"
     },
     {
      "path": "crates/agent/src/config.rs",
-     "line": 219,
-     "end_line": 286,
+     "line": 243,
+     "end_line": 310,
      "label": "policy: roots, limits, deny"
     }
    ]
@@ -240,14 +240,14 @@
    "sources": [
     {
      "path": "crates/agent/src/files.rs",
-     "line": 241,
-     "end_line": 284,
+     "line": 244,
+     "end_line": 287,
      "label": "load roots: dangerous/self checks"
     },
     {
      "path": "crates/agent/src/files.rs",
-     "line": 535,
-     "end_line": 567,
+     "line": 549,
+     "end_line": 581,
      "label": "resolve beneath the root"
     }
    ]
@@ -363,7 +363,8 @@
     "WireGuard (Noise IK) under pinned TLS 1.3: two independent mutual authentications",
     "Agent pins hub.key from the enrollment string before sending anything",
     "Unknown keys pass TLS only while a token is outstanding, and only to enroll",
-    "Every agent answer is re-validated by fbhub and again by filebrowser; downloads carry a SHA-256 trailer"
+    "Every agent answer is re-validated by fbhub and again by filebrowser; downloads carry a SHA-256 trailer",
+    "Kernel layers on each agent: Landlock + systemd sandbox around the cap-std jail; releases verified by SSH signature before install"
    ]
   },
   {
@@ -379,8 +380,8 @@
    "dot": "amber",
    "title": "Not yet built",
    "items": [
-    "P4 Landlock, systemd security gate, key rotation, signed packages",
-    "P5 delete (behind passkey step-up), macOS package",
+    "P5 delete behind passkey step-up; macOS package",
+    "fbhub (CP) key rotation, SBOM, agent local admin socket",
     "A9 open: reduced-isolation macOS tier (goldmine)"
    ]
   }
