@@ -97,12 +97,39 @@ pub struct TokenInfo {
     pub expires_unix_ms: i64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     format: u32,
     agents: Vec<AgentRecord>,
     tokens: Vec<TokenRecord>,
+    /// P5: fbhub's own key rotation.
+    #[serde(default, skip_serializing_if = "HubKeys::is_idle")]
+    hub: HubKeys,
+}
+
+/// P5: where fbhub's own key rotation stands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubKeys {
+    /// The key fbhub is rotating to (announced, not yet serving).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_pin: Option<String>,
+    /// Agents that recorded `next_pin`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acked: Vec<String>,
+    /// Agents still to be told the current key is now their only one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusive_due: Vec<String>,
+    /// fbhub keys retired by past rotations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<String>,
+}
+
+impl HubKeys {
+    fn is_idle(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A freshly issued token: the only time the secret exists on the hub.
@@ -322,8 +349,7 @@ impl Registry {
         let mut st = self.lock();
         let mut next = State {
             format: FORMAT,
-            agents: st.agents.clone(),
-            tokens: st.tokens.clone(),
+            ..(*st).clone()
         };
         let now = now_ms();
         if prune_first {
@@ -617,6 +643,83 @@ impl Registry {
                 .find(|a| a.agent_id == agent_id)
                 .and_then(|a| a.next_pin.take())
                 .is_some())
+        })
+    }
+
+    /// P5: fbhub's key rotation state.
+    pub fn hub_keys(&self) -> HubKeys {
+        self.lock().hub.clone()
+    }
+
+    /// P5: starts (or keeps) a hub key rotation to `next`.
+    pub fn hub_rotation_begin(&self, next: &Pin) -> Result<(), RegistryError> {
+        self.mutate(|st| {
+            let text = next.to_string();
+            if st.hub.next_pin.as_deref() != Some(&text) {
+                st.hub.next_pin = Some(text);
+                st.hub.acked.clear();
+            }
+            Ok(())
+        })
+    }
+
+    /// P5: `agent_id` recorded the next hub key.
+    pub fn hub_rotation_ack(&self, agent_id: &str) -> Result<(), RegistryError> {
+        self.mutate(|st| {
+            if st.hub.next_pin.is_some() && !st.hub.acked.iter().any(|a| a == agent_id) {
+                st.hub.acked.push(agent_id.to_string());
+            }
+            Ok(())
+        })
+    }
+
+    /// P5: active agents that haven't recorded the next hub key.
+    pub fn hub_rotation_unacked(&self) -> Vec<AgentRecord> {
+        let st = self.lock();
+        st.agents
+            .iter()
+            .filter(|a| a.state == AgentState::Active && !st.hub.acked.contains(&a.agent_id))
+            .cloned()
+            .collect()
+    }
+
+    /// P5: the rotation is done: `old` retired, and every active agent not
+    /// in `told` must still be told the new key is exclusive.
+    pub fn hub_rotation_finish(
+        &self,
+        old: Option<&Pin>,
+        told: &[String],
+    ) -> Result<(), RegistryError> {
+        self.mutate(|st| {
+            st.hub.next_pin = None;
+            st.hub.acked.clear();
+            st.hub.retired.extend(old.map(ToString::to_string));
+            let excess = st.hub.retired.len().saturating_sub(MAX_RETIRED_PINS);
+            st.hub.retired.drain(..excess);
+            st.hub.exclusive_due = st
+                .agents
+                .iter()
+                .filter(|a| a.state == AgentState::Active && !told.contains(&a.agent_id))
+                .map(|a| a.agent_id.clone())
+                .collect();
+            Ok(())
+        })
+    }
+
+    /// P5: `agent_id` was told the current hub key is exclusive.
+    pub fn hub_exclusive_done(&self, agent_id: &str) -> Result<(), RegistryError> {
+        self.mutate(|st| {
+            st.hub.exclusive_due.retain(|a| a != agent_id);
+            Ok(())
+        })
+    }
+
+    /// P5: drops a rotation whose next key is gone.
+    pub fn hub_rotation_abort(&self) -> Result<(), RegistryError> {
+        self.mutate(|st| {
+            st.hub.next_pin = None;
+            st.hub.acked.clear();
+            Ok(())
         })
     }
 

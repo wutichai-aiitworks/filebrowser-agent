@@ -47,6 +47,7 @@ fn hub(agents: &[Pin]) -> Arc<Hub> {
         max_handshakes: 0,
         per_ip_per_min: 0,
         heartbeat: Some(Duration::from_secs(1)),
+        key_path: None,
     })
     .unwrap()
 }
@@ -77,7 +78,7 @@ async fn status_list_and_disconnect() {
     assert_eq!(st.sessions, 0);
 
     let agent_cancel = CancellationToken::new();
-    let a = Agent::new(addr, hub.pin().clone(), &ak, "v-test".into()).unwrap();
+    let a = Agent::new(addr, hub.pin(), &ak, "v-test".into()).unwrap();
     let ac = agent_cancel.clone();
     tokio::spawn(async move { a.run(ac).await });
 
@@ -249,7 +250,7 @@ async fn enrollment_over_the_control_api() {
     );
     let token = EnrollToken::parse(&r.enrollment).unwrap();
     assert_eq!(token.id, r.token_id);
-    assert_eq!(token.hub_pin, *hub.pin());
+    assert_eq!(token.hub_pin, hub.pin());
 
     // A second token, cancelled: listed, then gone.
     let spare = c
@@ -318,7 +319,7 @@ async fn enrollment_over_the_control_api() {
     // Session, then revoke over the API: the agent stops for good.
     let agent = Agent::new(
         hub.advertised().unwrap().to_string(),
-        hub.pin().clone(),
+        hub.pin(),
         &ak,
         "v-test".into(),
     )
@@ -403,7 +404,7 @@ async fn file_access_over_the_control_api() {
     .unwrap();
     let cancel = CancellationToken::new();
     tokio::spawn(ctl.serve(hub.clone(), cancel.clone()));
-    let a = Agent::new(addr, hub.pin().clone(), &ak, "v".into())
+    let a = Agent::new(addr, hub.pin(), &ak, "v".into())
         .unwrap()
         .with_files(Arc::new(files));
     let ac = cancel.clone();
@@ -565,7 +566,7 @@ async fn writes_over_the_control_api() {
     .unwrap();
     let cancel = CancellationToken::new();
     tokio::spawn(ctl.serve(hub.clone(), cancel.clone()));
-    let a = Agent::new(addr, hub.pin().clone(), &ak, "v".into())
+    let a = Agent::new(addr, hub.pin(), &ak, "v".into())
         .unwrap()
         .with_files(Arc::new(files));
     let ac = cancel.clone();
@@ -791,7 +792,7 @@ async fn passkey_delete_over_the_control_api() {
     .unwrap();
     let cancel = CancellationToken::new();
     tokio::spawn(ctl.serve(hub.clone(), cancel.clone()));
-    let a = Agent::new(addr, hub.pin().clone(), &ak, "v".into())
+    let a = Agent::new(addr, hub.pin(), &ak, "v".into())
         .unwrap()
         .with_files(Arc::new(files));
     let ac = cancel.clone();

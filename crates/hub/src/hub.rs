@@ -41,7 +41,7 @@ use crate::h2::{self, H2Channel};
 use crate::pb::agent::agent_client::AgentClient;
 use crate::pb::agent::{
     EnrollRequest, EnrollResultRequest, HeartbeatRequest, HelloRequest, HelloResponse,
-    RevokeRequest, RotateCommitRequest, RotateRequest,
+    RevokeRequest, RotateCommitRequest, RotateRequest, TrustHubKeyRequest,
 };
 use crate::registry::{AgentRecord, Redeem, Registry, RegistryError};
 
@@ -74,6 +74,47 @@ pub struct HubConfig {
     /// Heartbeat interval each session is watched at; `None` disables the
     /// watch (HTTP/2 keepalive still detects dead links).
     pub heartbeat: Option<Duration>,
+    /// Where `key` is stored. With it, a hub key rotation (P5) persists the
+    /// next key beside it (`<key>.next`) and survives restarts.
+    pub key_path: Option<std::path::PathBuf>,
+}
+
+/// Where a pending next hub key is kept.
+pub fn next_hub_key_path(key: &std::path::Path) -> std::path::PathBuf {
+    let mut s = key.as_os_str().to_owned();
+    s.push(".next");
+    s.into()
+}
+
+fn acceptor_for(registry: &Arc<Registry>, key: &NodeKey) -> Result<TlsAcceptor, HubError> {
+    let (cert, der) = key.tls_identity()?;
+    let gate = registry.clone();
+    let authorize: Authorizer = Arc::new(move |p: &Pin| gate.admits(p));
+    Ok(TlsAcceptor::from(Arc::new(tls::server_config(
+        cert, der, authorize,
+    )?)))
+}
+
+/// P5: picks up a hub key rotation across a restart. The next key on disk
+/// resumes it; a finish interrupted after the key file was replaced is
+/// completed; a rotation whose next key is gone is abandoned.
+fn recover_hub_rotation(cfg: &HubConfig) -> Result<Option<NodeKey>, HubError> {
+    let (Some(kp), Some(next_pin)) = (&cfg.key_path, cfg.registry.hub_keys().next_pin) else {
+        return Ok(None);
+    };
+    if next_pin == cfg.key.pin().to_string() {
+        tracing::warn!("completing a hub key rotation interrupted after the key was replaced");
+        cfg.registry.hub_rotation_finish(None, &[])?;
+        return Ok(None);
+    }
+    match NodeKey::load_file(&next_hub_key_path(kp)) {
+        Ok(k) if k.pin().to_string() == next_pin => Ok(Some(k)),
+        _ => {
+            tracing::warn!("hub key rotation abandoned: its next key is missing");
+            cfg.registry.hub_rotation_abort()?;
+            Ok(None)
+        }
+    }
 }
 
 /// Why the hub refused to start, or refused one agent connection.
@@ -168,13 +209,18 @@ impl Session {
 
 /// Accepts agent connections; create with [`Hub::new`].
 pub struct Hub {
-    acceptor: TlsAcceptor,
+    /// The TLS acceptor and the pin of the key it serves (swapped when a
+    /// hub key rotation finishes, P5).
+    tls: std::sync::RwLock<(TlsAcceptor, Pin)>,
+    /// P5: the key being rotated to, while a rotation is in progress.
+    next: Mutex<Option<NodeKey>>,
+    /// Where the hub key lives (`None` in tests: rotation stays in memory).
+    key_path: Option<std::path::PathBuf>,
     registry: Arc<Registry>,
     allow: Vec<IpNet>,
     /// The address agents dial, recorded by `serve`; goes into tokens.
     advertise: Mutex<Option<SocketAddr>>,
     heartbeat: Option<Duration>,
-    pin: Pin,
     handshakes: Arc<Semaphore>,
     per_ip: RateLimit,
     live: Mutex<HashMap<String, Arc<Session>>>,
@@ -190,22 +236,21 @@ impl Hub {
         if let Some(n) = cfg.allow.iter().find(|n| n.prefix_len() == 0) {
             return Err(HubError::AllowAll(*n));
         }
-        let (cert, der) = cfg.key.tls_identity()?;
-        let gate = cfg.registry.clone();
-        let authorize: Authorizer = Arc::new(move |p: &Pin| gate.admits(p));
-        let tls = tls::server_config(cert, der, authorize)?;
+        let acceptor = acceptor_for(&cfg.registry, &cfg.key)?;
+        let next = recover_hub_rotation(&cfg)?;
         let max = if cfg.max_handshakes == 0 {
             DEFAULT_MAX_HANDSHAKES
         } else {
             cfg.max_handshakes
         };
         Ok(Arc::new(Self {
-            acceptor: TlsAcceptor::from(Arc::new(tls)),
+            tls: std::sync::RwLock::new((acceptor, cfg.key.pin())),
+            next: Mutex::new(next),
+            key_path: cfg.key_path,
             registry: cfg.registry,
             allow: cfg.allow,
             advertise: Mutex::new(None),
             heartbeat: cfg.heartbeat.map(|d| d.clamp(MIN_HEARTBEAT, MAX_HEARTBEAT)),
-            pin: cfg.key.pin(),
             handshakes: Arc::new(Semaphore::new(max)),
             per_ip: RateLimit::new(cfg.per_ip_per_min),
             live: Mutex::new(HashMap::new()),
@@ -214,8 +259,20 @@ impl Hub {
     }
 
     /// The hub's own pin, which agents must be configured with.
-    pub fn pin(&self) -> &Pin {
-        &self.pin
+    pub fn pin(&self) -> Pin {
+        self.tls
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .clone()
+    }
+
+    fn acceptor(&self) -> TlsAcceptor {
+        self.tls
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .clone()
     }
 
     /// The enrollment registry.
@@ -288,7 +345,7 @@ impl Hub {
         remote: SocketAddr,
     ) -> Result<Option<Arc<Session>>, HubError> {
         tcp.set_nodelay(true)?;
-        let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(tcp))
+        let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor().accept(tcp))
             .await
             .map_err(|_| HubError::Timeout("tls handshake"))??;
         let conn = stream.get_ref().1;
@@ -474,6 +531,21 @@ impl Hub {
                 }
             });
         }
+        // P5: hub key rotation: announce the next key to agents that haven't
+        // recorded it, and the exclusive key to those still due.
+        let hk = self.registry.hub_keys();
+        let next = hk.next_pin.as_deref().and_then(|p| Pin::parse(p).ok());
+        let announce = match next {
+            Some(p) if !hk.acked.contains(&s.agent_id) => Some((p, false)),
+            _ if hk.exclusive_due.contains(&s.agent_id) => Some((self.pin(), true)),
+            _ => None,
+        };
+        if let Some((pin, exclusive)) = announce {
+            let (hub, sess) = (Arc::clone(self), s.clone());
+            tokio::spawn(async move {
+                hub.announce(&sess, &pin, exclusive).await;
+            });
+        }
         if let Some(period) = self.heartbeat {
             tokio::spawn(watch_heartbeat(s, period));
         }
@@ -515,12 +587,7 @@ impl Hub {
         let addr = self.advertised().ok_or(HubError::NotServing)?;
         let issued = self.registry.issue(name, expected_host, ttl)?;
         tracing::warn!(token = %issued.id, name, expected_host, "enrollment token issued");
-        let token = EnrollToken::new(
-            issued.id,
-            *issued.secret,
-            self.pin.clone(),
-            addr.to_string(),
-        );
+        let token = EnrollToken::new(issued.id, *issued.secret, self.pin(), addr.to_string());
         Ok((token, issued.expires_unix_ms))
     }
 
@@ -611,6 +678,117 @@ impl Hub {
             Ok(Err(st)) => Err(HubError::Hello(st)),
             Err(_) => Err(HubError::Timeout("rotate commit")),
         }
+    }
+
+    /// P5: tells one agent about a hub key; records its acknowledgement.
+    async fn announce(&self, s: &Session, pin: &Pin, exclusive: bool) -> bool {
+        let mut c = s.client();
+        let req = TrustHubKeyRequest {
+            pin: pin.to_string(),
+            exclusive,
+        };
+        let ok = matches!(
+            tokio::time::timeout(RPC_TIMEOUT, c.trust_hub_key(req)).await,
+            Ok(Ok(_))
+        );
+        if !ok {
+            tracing::warn!(agent = %s.agent_id, exclusive, "agent did not record the hub key");
+            return false;
+        }
+        let rec = if exclusive {
+            self.registry.hub_exclusive_done(&s.agent_id)
+        } else {
+            self.registry.hub_rotation_ack(&s.agent_id)
+        };
+        if let Err(e) = rec {
+            tracing::warn!(agent = %s.agent_id, error = %e, "could not record the hub key acknowledgement");
+        }
+        true
+    }
+
+    /// P5: starts rotating fbhub's own key (or returns the one in
+    /// progress). The next key is stored beside the current one and
+    /// announced to every connected agent (and to the rest as they
+    /// connect); fbhub keeps serving the current key until the finish.
+    pub async fn begin_hub_rotation(self: &Arc<Self>) -> Result<Pin, HubError> {
+        let next = {
+            let mut g = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.is_none() {
+                let k = NodeKey::generate()?;
+                if let Some(kp) = &self.key_path {
+                    let np = next_hub_key_path(kp);
+                    let _ = std::fs::remove_file(&np); // a stale one from an abandoned rotation
+                    k.write_file(&np)?;
+                }
+                *g = Some(k);
+            }
+            g.as_ref().map(NodeKey::pin)
+        }
+        .ok_or_else(|| HubError::Rotation("no next key".into()))?;
+        self.registry.hub_rotation_begin(&next)?;
+        tracing::warn!(next = %next, "hub key rotation started");
+        for s in self.sessions() {
+            self.announce(&s, &next, false).await;
+        }
+        Ok(next)
+    }
+
+    /// P5: switches fbhub to its next key. Connected agents are told it is
+    /// now their only hub key; the old key is retired; sessions are closed
+    /// and agents reconnect against the new key. Refused while active
+    /// agents haven't recorded the next key (they would have to re-enroll),
+    /// unless `force`. Returns the new pin and the agents left behind.
+    pub async fn finish_hub_rotation(
+        self: &Arc<Self>,
+        force: bool,
+    ) -> Result<(Pin, Vec<String>), HubError> {
+        if self.registry.hub_keys().next_pin.is_none() {
+            return Err(HubError::Rotation(
+                "no hub key rotation is in progress".into(),
+            ));
+        }
+        let behind: Vec<String> = self
+            .registry
+            .hub_rotation_unacked()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        if !behind.is_empty() && !force {
+            return Err(HubError::Rotation(format!(
+                "{} active agent(s) haven't recorded the new hub key yet ({}); they would have to re-enroll. \
+                 Wait for them to connect, or finish with force.",
+                behind.len(),
+                behind.join(", ")
+            )));
+        }
+        let key = self
+            .next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| HubError::Rotation("the next hub key is missing".into()))?;
+        let new = key.pin();
+        let mut told = Vec::new();
+        for s in self.sessions() {
+            if self.announce(&s, &new, true).await {
+                told.push(s.agent_id.clone());
+            }
+        }
+        if let Some(kp) = &self.key_path {
+            std::fs::rename(next_hub_key_path(kp), kp)?;
+            if let Some(dir) = kp.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+            }
+        }
+        let old = self.pin();
+        self.registry.hub_rotation_finish(Some(&old), &told)?;
+        let acceptor = acceptor_for(&self.registry, &key)?;
+        *self.tls.write().unwrap_or_else(PoisonError::into_inner) = (acceptor, new.clone());
+        tracing::warn!(old = %old, new = %new, left_behind = behind.len(), "hub key rotation finished");
+        for s in self.sessions() {
+            s.close();
+        }
+        Ok((new, behind))
     }
 
     /// Stops every `serve` loop and ends every session. Idempotent.
@@ -721,6 +899,7 @@ mod tests {
             max_handshakes: 0,
             per_ip_per_min: 0,
             heartbeat: Some(Duration::ZERO),
+            key_path: None,
         })
     }
 

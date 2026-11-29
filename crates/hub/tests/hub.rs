@@ -57,6 +57,7 @@ async fn start_hub(
         max_handshakes: 0,
         per_ip_per_min: 0,
         heartbeat,
+        key_path: None,
     })
     .unwrap();
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -68,7 +69,7 @@ async fn start_hub(
 }
 
 fn agent(addr: &str, hub: &Hub, k: &NodeKey) -> Agent {
-    Agent::new(addr.to_string(), hub.pin().clone(), k, "test".into()).unwrap()
+    Agent::new(addr.to_string(), hub.pin(), k, "test".into()).unwrap()
 }
 
 fn connect(agent: Agent, cancel: &CancellationToken) -> JoinHandle<Result<(), AgentError>> {
@@ -181,7 +182,7 @@ async fn source_not_allowed_is_closed_before_tls() {
 
 fn good_client(k: &NodeKey, hub: &Hub) -> ClientConfig {
     let (cert, der) = k.tls_identity().unwrap();
-    tls::client_config(cert, der, hub.pin().clone(), ALPN).unwrap()
+    tls::client_config(cert, der, hub.pin(), ALPN).unwrap()
 }
 
 fn builder(hub: &Hub) -> rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert> {
@@ -189,7 +190,7 @@ fn builder(hub: &Hub) -> rustls::ConfigBuilder<ClientConfig, rustls::client::Wan
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(hub.pin().clone())))
+        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(hub.pin())))
 }
 
 #[derive(Debug)]
@@ -572,6 +573,13 @@ impl apb::agent_server::Agent for Liar {
     ) -> Result<Response<apb::DeleteResponse>, Status> {
         Err(Status::unimplemented("no"))
     }
+
+    async fn trust_hub_key(
+        &self,
+        _: Request<apb::TrustHubKeyRequest>,
+    ) -> Result<Response<apb::TrustHubKeyResponse>, Status> {
+        Err(Status::unimplemented("no"))
+    }
 }
 
 /// Serves `liar` as an enrolled agent; resolves when the hub drops it.
@@ -718,7 +726,7 @@ async fn hostile_enrollment_attempts() {
     let (hub, addr) = start_hub(loopback(), &[], None).await;
     let enroll_client = |k: &NodeKey| {
         let (cert, der) = k.tls_identity().unwrap();
-        tls::client_config(cert, der, hub.pin().clone(), tls::ENROLL_ALPN).unwrap()
+        tls::client_config(cert, der, hub.pin(), tls::ENROLL_ALPN).unwrap()
     };
     let (token, _) = hub
         .issue_token("victim", "", Duration::from_secs(60))
@@ -926,6 +934,7 @@ async fn per_ip_handshake_limit() {
         max_handshakes: 0,
         per_ip_per_min: 2,
         heartbeat: None,
+        key_path: None,
     })
     .unwrap();
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();

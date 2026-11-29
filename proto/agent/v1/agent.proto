@@ -90,6 +90,13 @@ service Agent {
   // approver's passkey made for it; the control plane can't produce one.
   rpc BeginDelete(BeginDeleteRequest) returns (BeginDeleteResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
+
+  // --- P5: fbhub key rotation ----------------------------------------------
+  // TrustHubKey announces a hub key over the pinned session. Not exclusive:
+  // the agent accepts it besides the keys it trusts (rotation started).
+  // Exclusive: it becomes the only one and every other key, the agent.toml
+  // pin included, is retired for good (rotation finished).
+  rpc TrustHubKey(TrustHubKeyRequest) returns (TrustHubKeyResponse);
 }
 
 message HelloRequest {
@@ -318,3 +325,10 @@ message DeleteResponse {
   // Who approved it (the approver's name in agent.toml).
   string approved_by = 1;
 }
+
+message TrustHubKeyRequest {
+  string pin = 1;
+  bool exclusive = 2;
+}
+
+message TrustHubKeyResponse {}

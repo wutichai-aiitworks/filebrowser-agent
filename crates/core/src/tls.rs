@@ -90,12 +90,18 @@ fn single(intermediates: &[CertificateDer<'_>], who: &str) -> Result<(), TlsErro
 /// Agent side: accepts exactly one server key, the pinned hub.
 #[derive(Debug)]
 pub struct PinnedServerVerifier {
-    pin: Pin,
+    /// Accepted hub keys: normally one; two while fbhub rotates its key.
+    pins: Vec<Pin>,
 }
 
 impl PinnedServerVerifier {
     pub fn new(pin: Pin) -> Self {
-        Self { pin }
+        Self { pins: vec![pin] }
+    }
+
+    /// Accepts any of `pins` (P5: fbhub key rotation). Empty accepts none.
+    pub fn any_of(pins: Vec<Pin>) -> Self {
+        Self { pins }
     }
 }
 
@@ -110,10 +116,13 @@ impl ServerCertVerifier for PinnedServerVerifier {
     ) -> Result<ServerCertVerified, TlsError> {
         single(intermediates, "control plane")?;
         let got = peer_pin(end_entity)?;
-        if !got.ct_eq(&self.pin) {
+        // Check every pin (no early exit) so timing doesn't say which matched.
+        let ok = self.pins.iter().fold(false, |acc, p| got.ct_eq(p) | acc);
+        if !ok {
+            let want: Vec<String> = self.pins.iter().map(ToString::to_string).collect();
             return Err(TlsError::General(format!(
                 "control plane key {got} does not match pinned {}",
-                self.pin
+                want.join(" or ")
             )));
         }
         Ok(ServerCertVerified::assertion())
@@ -215,10 +224,20 @@ pub fn client_config(
     hub_pin: Pin,
     alpn: &[u8],
 ) -> Result<ClientConfig, TlsError> {
+    client_config_any(cert, key, vec![hub_pin], alpn)
+}
+
+/// Like [`client_config`], trusting any of `hub_pins` (P5 hub rotation).
+pub fn client_config_any(
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    hub_pins: Vec<Pin>,
+    alpn: &[u8],
+) -> Result<ClientConfig, TlsError> {
     let mut cfg = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous() // the custom verifier IS the trust decision; see module docs
-        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(hub_pin)))
+        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::any_of(hub_pins)))
         .with_client_auth_cert(vec![cert], key)?;
     cfg.alpn_protocols = vec![alpn.to_vec()];
     cfg.resumption = rustls::client::Resumption::disabled(); // full handshake every time, no 0-RTT
@@ -251,6 +270,34 @@ pub fn server_config(
 mod tests {
     use super::*;
     use crate::identity::NodeKey;
+
+    #[test]
+    fn server_verifier_accepts_any_listed_pin() {
+        let (a, b, c) = (
+            NodeKey::generate().unwrap(),
+            NodeKey::generate().unwrap(),
+            NodeKey::generate().unwrap(),
+        );
+        let name = ServerName::try_from("x").unwrap();
+        let v = PinnedServerVerifier::any_of(vec![a.pin(), b.pin()]);
+        for k in [&a, &b] {
+            let (cert, _) = k.tls_identity().unwrap();
+            assert!(
+                v.verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+                    .is_ok()
+            );
+        }
+        let (cert, _) = c.tls_identity().unwrap();
+        assert!(
+            v.verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+                .is_err()
+        );
+        let none = PinnedServerVerifier::any_of(vec![]);
+        assert!(
+            none.verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+                .is_err()
+        );
+    }
 
     #[test]
     fn server_verifier_checks_pin_and_chain() {

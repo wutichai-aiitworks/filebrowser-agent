@@ -29,6 +29,7 @@ async fn start(allow: &str) -> (Arc<Hub>, String) {
         max_handshakes: 0,
         per_ip_per_min: 0,
         heartbeat: Some(Duration::from_secs(1)),
+        key_path: None,
     })
     .unwrap();
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -70,7 +71,7 @@ async fn enroll_pending_approve_session_revoke() {
     let reg = hub.registry();
     let (token, expires) = hub.issue_token("web-1", "", TTL).unwrap();
     assert!(expires > 0);
-    assert_eq!(token.hub_pin, *hub.pin());
+    assert_eq!(token.hub_pin, hub.pin());
     assert_eq!(token.address, addr);
 
     let k = NodeKey::generate().unwrap();
@@ -90,7 +91,7 @@ async fn enroll_pending_approve_session_revoke() {
 
     // Pending: refused. With a token outstanding the key passes TLS and is
     // refused after it; with none it is refused in the handshake. Both.
-    let session = |k: &NodeKey| Agent::new(addr.clone(), hub.pin().clone(), k, "t".into()).unwrap();
+    let session = |k: &NodeKey| Agent::new(addr.clone(), hub.pin(), k, "t".into()).unwrap();
     let (other, _) = hub.issue_token("keep-window-open", "", TTL).unwrap();
     let res = session(&k).connect_once(&CancellationToken::new()).await;
     assert!(res.is_err(), "pending agent got a session (window open)");
@@ -219,7 +220,7 @@ async fn closed_window_and_forged_tokens() {
     let forged = EnrollToken::new(
         enroll::generate_token_id().unwrap(),
         *enroll::generate_secret().unwrap(),
-        hub.pin().clone(),
+        hub.pin(),
         addr.clone(),
     );
     // No token outstanding: refused in the handshake, not by the token check.

@@ -91,6 +91,12 @@ pub struct Agent {
     hub_address: String,
     /// The current TLS identity and ID; swapped after a key rotation.
     ident: std::sync::Mutex<(Arc<ClientConfig>, String)>,
+    /// The key's certificate and private key, for rebuilding the TLS
+    /// config when the trusted hub keys change (P5).
+    creds: std::sync::Mutex<(
+        rustls::pki_types::CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    )>,
     hub_pin: Pin,
     /// Where the key lives (P4 rotation reloads it from here).
     key_path: Option<std::path::PathBuf>,
@@ -110,10 +116,12 @@ impl Agent {
         version: String,
     ) -> Result<Self, AgentError> {
         let (cert, der) = key.tls_identity()?;
+        let creds = std::sync::Mutex::new((cert.clone(), der.clone_key()));
         let tls = Arc::new(tls::client_config(cert, der, hub_pin.clone(), ALPN)?);
         Ok(Self {
             hub_address,
             ident: std::sync::Mutex::new((tls, key.pin().agent_id())),
+            creds,
             hub_pin,
             key_path: None,
             version,
@@ -137,6 +145,7 @@ impl Agent {
         version: String,
     ) -> Result<Self, AgentError> {
         let (cert, der) = key.tls_identity()?;
+        let creds = std::sync::Mutex::new((cert.clone(), der.clone_key()));
         let tls = Arc::new(tls::client_config(
             cert,
             der,
@@ -146,6 +155,7 @@ impl Agent {
         Ok(Self {
             hub_address: token.address.clone(),
             ident: std::sync::Mutex::new((tls, key.pin().agent_id())),
+            creds,
             hub_pin: token.hub_pin.clone(),
             key_path: None,
             version,
@@ -182,6 +192,10 @@ impl Agent {
             .ok_or(AgentError::Refused("no key path to reload".into()))?;
         let key = NodeKey::load_file(path)?;
         let (cert, der) = key.tls_identity()?;
+        *self
+            .creds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (cert.clone(), der.clone_key());
         let tls = Arc::new(tls::client_config(cert, der, self.hub_pin.clone(), ALPN)?);
         *self
             .ident
@@ -277,7 +291,30 @@ impl Agent {
     }
 
     async fn connection(&self, cancel: &CancellationToken) -> Result<Ended, AgentError> {
-        let (tls, id) = self.ident();
+        let (mut tls, id) = self.ident();
+        // P5: trust the hub keys fbhub announced (and not the retired ones).
+        if self.enroll.is_none() {
+            if let Some(kp) = &self.key_path {
+                let pins = crate::hubpins::HubPins::load(kp)
+                    .map_err(|e| AgentError::Refused(format!("hub keys: {e}")))?
+                    .effective(&self.hub_pin);
+                if pins.is_empty() {
+                    return Err(AgentError::Refused(
+                        "every hub key this agent knew was retired; re-enroll".into(),
+                    ));
+                }
+                if pins != [self.hub_pin.clone()] {
+                    let (cert, der) = {
+                        let c = self
+                            .creds
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (c.0.clone(), c.1.clone_key())
+                    };
+                    tls = Arc::new(tls::client_config_any(cert, der, pins, ALPN)?);
+                }
+            }
+        }
         let tcp = tokio::select! {
             () = cancel.cancelled() => return Ok(Ended::Cancelled),
             r = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(&self.hub_address)) => {
@@ -309,7 +346,9 @@ impl Agent {
             .with_events(tx)
             .with_files(self.files.clone());
         if let Some(p) = &self.key_path {
-            svc = svc.with_key_path(p.clone());
+            svc = svc
+                .with_key_path(p.clone())
+                .with_hub_pin(self.hub_pin.clone());
         }
         if let Some(token) = &self.enroll {
             svc = svc.enrolling(token.clone());

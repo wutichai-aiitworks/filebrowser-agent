@@ -52,6 +52,7 @@ async fn fx() -> Fx {
         max_handshakes: 0,
         per_ip_per_min: 0,
         heartbeat: Some(Duration::from_secs(1)),
+        key_path: None,
     })
     .unwrap();
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -70,7 +71,7 @@ async fn fx() -> Fx {
 /// Runs an agent from the key file until `cancel`.
 fn start_agent(f: &Fx, cancel: &CancellationToken) -> tokio::task::JoinHandle<()> {
     let k = NodeKey::load_file(&f.key_path).unwrap();
-    let a = Agent::new(f.addr.clone(), f.hub.pin().clone(), &k, "t".into())
+    let a = Agent::new(f.addr.clone(), f.hub.pin(), &k, "t".into())
         .unwrap()
         .with_key_path(f.key_path.clone());
     let c = cancel.clone();

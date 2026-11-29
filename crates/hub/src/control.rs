@@ -235,6 +235,17 @@ impl ControlService {
     }
 }
 
+impl ControlService {
+    fn unacked(&self) -> Vec<String> {
+        self.hub
+            .registry()
+            .hub_rotation_unacked()
+            .into_iter()
+            .map(|a| a.name)
+            .collect()
+    }
+}
+
 #[tonic::async_trait]
 impl HubApi for ControlService {
     async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
@@ -242,6 +253,8 @@ impl HubApi for ControlService {
             hub_pin: self.hub.pin().to_string(),
             version: crate::VERSION.to_string(),
             sessions: u32::try_from(self.hub.sessions().len()).unwrap_or(u32::MAX),
+            next_hub_pin: self.hub.registry().hub_keys().next_pin.unwrap_or_default(),
+            unacked_agents: self.unacked(),
         }))
     }
 
@@ -429,6 +442,31 @@ impl HubApi for ControlService {
             new_agent_id: pin.agent_id(),
             new_pin: pin.to_string(),
             completed,
+        }))
+    }
+
+    async fn begin_hub_rotation(
+        &self,
+        _: Request<fbhub_pb::BeginHubRotationRequest>,
+    ) -> Result<Response<fbhub_pb::HubRotationResponse>, Status> {
+        let next = self.hub.begin_hub_rotation().await.map_err(status)?;
+        Ok(Response::new(fbhub_pb::HubRotationResponse {
+            hub_pin: self.hub.pin().to_string(),
+            next_hub_pin: next.to_string(),
+            unacked_agents: self.unacked(),
+        }))
+    }
+
+    async fn finish_hub_rotation(
+        &self,
+        req: Request<fbhub_pb::FinishHubRotationRequest>,
+    ) -> Result<Response<fbhub_pb::HubRotationResponse>, Status> {
+        let force = req.into_inner().force;
+        let (pin, behind) = self.hub.finish_hub_rotation(force).await.map_err(status)?;
+        Ok(Response::new(fbhub_pb::HubRotationResponse {
+            hub_pin: pin.to_string(),
+            next_hub_pin: String::new(),
+            unacked_agents: behind,
         }))
     }
 

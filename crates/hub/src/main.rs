@@ -40,7 +40,7 @@ const DEFAULT_CONFIG: &str = "/etc/fbhub/hub.toml";
 const DEFAULT_SOCKET: &str = "/run/fbhub/control.sock";
 const USAGE: &str = "usage: fbhub <keygen|fingerprint|run|status|agents|disconnect ID|\
                      token NAME|cancel-token ID|enrollments|approve ID FINGERPRINT|revoke ID|\
-                     ls ID PATH|mkdir ID PATH|rotate ID|version> \
+                     ls ID PATH|mkdir ID PATH|rotate ID|rotate-hub begin|finish|force-finish|version> \
                      [--key PATH | --config PATH | --socket PATH | --host NAME | --ttl SECS]";
 
 type Res = Result<(), Box<dyn std::error::Error>>;
@@ -117,6 +117,8 @@ enum Ctl {
     Mkdir(String, String),
     /// Rotate an agent's key (P4).
     Rotate(String),
+    /// Begin (`None`) or finish (`Some(force)`) rotating fbhub's key (P5).
+    RotateHub(Option<bool>),
 }
 
 fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
@@ -144,6 +146,20 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
         "rotate" => {
             let a = Args::parse(rest, 1, sock)?;
             (Ctl::Rotate(a.pos[0].clone()), a)
+        }
+        "rotate-hub" => {
+            let a = Args::parse(rest, 1, sock)?;
+            let step = match a.pos[0].as_str() {
+                "begin" => None,
+                "finish" => Some(false),
+                "force-finish" => Some(true),
+                o => {
+                    return Err(
+                        format!("rotate-hub {o:?}: expected begin, finish or force-finish").into(),
+                    );
+                }
+            };
+            (Ctl::RotateHub(step), a)
         }
         "disconnect" | "cancel-token" | "revoke" => {
             let a = Args::parse(rest, 1, sock)?;
@@ -225,6 +241,51 @@ fn print_enrollment(out: &mut dyn Write, a: &Enrollment) -> std::io::Result<()> 
 
 type Client = fbhub::pb::hub::hub_client::HubClient<fbhub::h2::H2Channel>;
 
+async fn rotate_hub(c: &mut Client, step: Option<bool>, out: &mut dyn Write) -> Res {
+    use fbhub::pb::hub::{BeginHubRotationRequest, FinishHubRotationRequest};
+    let Some(force) = step else {
+        let r = c
+            .begin_hub_rotation(BeginHubRotationRequest {})
+            .await?
+            .into_inner();
+        writeln!(
+            out,
+            "hub pin:      {}\nnext hub pin: {}",
+            r.hub_pin, r.next_hub_pin
+        )?;
+        if r.unacked_agents.is_empty() {
+            writeln!(
+                out,
+                "every active agent has the next key: run `fbhub rotate-hub finish`"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "waiting for: {} (they record it when they connect)",
+                r.unacked_agents.join(", ")
+            )?;
+        }
+        writeln!(
+            out,
+            "update `hub.pin` in agent.toml for new enrollments after the finish"
+        )?;
+        return Ok(());
+    };
+    let r = c
+        .finish_hub_rotation(FinishHubRotationRequest { force })
+        .await?
+        .into_inner();
+    writeln!(out, "hub pin: {} (old key retired)", r.hub_pin)?;
+    if !r.unacked_agents.is_empty() {
+        writeln!(
+            out,
+            "left behind (must re-enroll): {}",
+            r.unacked_agents.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
 fn client(ctl: Ctl, socket: &Path, out: &mut dyn Write) -> Res {
     runtime()?.block_on(async {
         let mut c = control::connect(socket).await?;
@@ -248,6 +309,7 @@ fn client(ctl: Ctl, socket: &Path, out: &mut dyn Write) -> Res {
                 )?;
                 Ok(())
             }
+            Ctl::RotateHub(step) => rotate_hub(&mut c, step, out).await,
             Ctl::Mkdir(id, p) => {
                 let i = c
                     .mkdir_all(fbhub::pb::hub::FileRequest {
@@ -299,6 +361,18 @@ async fn sessions(c: &mut Client, ctl: Ctl, out: &mut dyn Write) -> Res {
                 "hub pin:  {}\nversion:  {}\nsessions: {}",
                 s.hub_pin, s.version, s.sessions
             )?;
+            if !s.next_hub_pin.is_empty() {
+                writeln!(
+                    out,
+                    "rotating: next hub pin {}\nwaiting for: {}",
+                    s.next_hub_pin,
+                    if s.unacked_agents.is_empty() {
+                        "nobody (ready to finish)".to_string()
+                    } else {
+                        s.unacked_agents.join(", ")
+                    }
+                )?;
+            }
         }
         Ctl::Agents => {
             let list = c.list_agents(ListAgentsRequest {}).await?.into_inner();
@@ -416,6 +490,7 @@ fn run(config: &Path) -> Res {
         allow: cfg.allow,
         max_handshakes: cfg.max_handshakes,
         per_ip_per_min: cfg.per_ip_per_min,
+        key_path: Some(cfg.key.clone()),
         heartbeat: Some(cfg.heartbeat),
     })?;
     runtime()?.block_on(async move {

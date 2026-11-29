@@ -7,6 +7,7 @@ pub mod agent;
 pub mod approve;
 pub mod config;
 pub mod files;
+pub mod hubpins;
 pub mod sandbox;
 pub mod service;
 pub mod write;

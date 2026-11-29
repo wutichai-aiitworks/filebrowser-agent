@@ -340,7 +340,7 @@ impl Approvals {
             .find(|x| x.credential_id == a.credential_id)
             .ok_or(ApproveError::UnknownCredential)?;
         let cd: ClientData = serde_json::from_slice(&a.client_data_json)
-            .map_err(|_| ApproveError::Invalid("client data is not JSON"))?;
+            .map_err(|_| ApproveError::Invalid("client data is malformed"))?;
         if cd.kind != "webauthn.get" {
             return Err(ApproveError::Invalid("not an assertion"));
         }

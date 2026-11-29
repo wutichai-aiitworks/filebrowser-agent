@@ -87,6 +87,15 @@ service Hub {
   // --- P5: passkey-approved delete, forwarded; the AGENT verifies ---------
   rpc BeginDelete(BeginDeleteFileRequest) returns (BeginDeleteFileResponse);
   rpc Delete(DeleteFileRequest) returns (DeleteFileResponse);
+
+  // --- P5: fbhub's own key ---------------------------------------------
+  // BeginHubRotation creates fbhub's next key (or returns the one in
+  // progress) and announces it to agents, which then accept either key.
+  // FinishHubRotation switches to it and retires the old key everywhere;
+  // FAILED_PRECONDITION while active agents haven't recorded it, unless
+  // force (those agents must then re-enroll).
+  rpc BeginHubRotation(BeginHubRotationRequest) returns (HubRotationResponse);
+  rpc FinishHubRotation(FinishHubRotationRequest) returns (HubRotationResponse);
 }
 
 message StatusRequest {}
@@ -95,6 +104,10 @@ message StatusResponse {
   string hub_pin = 1;
   string version = 2;
   uint32 sessions = 3;
+  // P5: set while a hub key rotation is in progress.
+  string next_hub_pin = 4;
+  // Active agents that haven't recorded next_hub_pin yet (names).
+  repeated string unacked_agents = 5;
 }
 
 message ListAgentsRequest {}
@@ -372,4 +385,19 @@ message DeleteFileRequest {
 
 message DeleteFileResponse {
   string approved_by = 1;
+}
+
+message BeginHubRotationRequest {}
+
+message FinishHubRotationRequest {
+  bool force = 1;
+}
+
+message HubRotationResponse {
+  // Begin: the current pin; finish: the new one.
+  string hub_pin = 1;
+  // Begin: the next pin; finish: empty.
+  string next_hub_pin = 2;
+  // Begin: agents yet to record the next key; finish: agents left behind.
+  repeated string unacked_agents = 3;
 }

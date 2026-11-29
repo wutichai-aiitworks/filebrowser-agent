@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest;
 use fbagent_core::enroll::EnrollToken;
-use fbagent_core::identity::NodeKey;
+use fbagent_core::identity::{NodeKey, Pin};
 use fbagent_core::limits::MAX_CHUNK_BYTES;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -31,7 +31,7 @@ use pb::{
     HeartbeatEvent, HeartbeatRequest, HelloRequest, HelloResponse, OpenChunk, OpenRequest,
     OpenTrailer, PathRequest, PutMsg, PutTrailer, RealPathResponse, RenameRequest, RevokeRequest,
     RevokeResponse, RotateCommitRequest, RotateCommitResponse, RotateRequest, RotateResponse,
-    open_chunk,
+    TrustHubKeyRequest, TrustHubKeyResponse, open_chunk,
 };
 
 use crate::files::{self, Files, FsError};
@@ -87,6 +87,8 @@ pub struct AgentService {
     files: Arc<Files>,
     /// Where the key lives, for rotation (P4).
     key_path: Option<std::path::PathBuf>,
+    /// The hub pin from agent.toml (P5 hub key rotation).
+    hub_pin: Option<Pin>,
 }
 
 impl AgentService {
@@ -99,7 +101,15 @@ impl AgentService {
             events: None,
             files: Arc::new(Files::empty()),
             key_path: None,
+            hub_pin: None,
         }
+    }
+
+    /// The agent.toml hub pin, for retiring it on an exclusive announcement.
+    #[must_use]
+    pub fn with_hub_pin(mut self, pin: Pin) -> Self {
+        self.hub_pin = Some(pin);
+        self
     }
 
     /// Allows key rotation of the key stored at `path`.
@@ -796,6 +806,26 @@ impl Agent for AgentService {
             },
         )
         .await
+    }
+
+    /// P5: records a hub key fbhub announced (see `hubpins`).
+    async fn trust_hub_key(
+        &self,
+        req: Request<TrustHubKeyRequest>,
+    ) -> Result<Response<TrustHubKeyResponse>, Status> {
+        let (key, _) = self.rotation_paths()?;
+        let config_pin = self
+            .hub_pin
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("this agent can't record hub keys"))?;
+        let r = req.into_inner();
+        let pin = Pin::parse(&r.pin).map_err(|_| Status::invalid_argument("malformed hub pin"))?;
+        let mut hp = crate::hubpins::HubPins::load(&key).map_err(Status::internal)?;
+        hp.trust(pin.clone(), r.exclusive, &config_pin)
+            .map_err(Status::failed_precondition)?;
+        hp.save(&key).map_err(Status::internal)?;
+        tracing::warn!(rpc = "TrustHubKey", pin = %pin, exclusive = r.exclusive, "hub key recorded");
+        Ok(Response::new(TrustHubKeyResponse {}))
     }
 }
 
