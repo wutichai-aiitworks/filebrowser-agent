@@ -83,6 +83,10 @@ service Hub {
   // name and history, and the old key is refused once the agent has
   // reconnected with the new one. UNAVAILABLE if the agent is offline.
   rpc RotateKey(RotateKeyRequest) returns (RotateKeyResponse);
+
+  // --- P5: passkey-approved delete, forwarded; the AGENT verifies ---------
+  rpc BeginDelete(BeginDeleteFileRequest) returns (BeginDeleteFileResponse);
+  rpc Delete(DeleteFileRequest) returns (DeleteFileResponse);
 }
 
 message StatusRequest {}
@@ -120,6 +124,7 @@ message Policy {
   repeated string deny_globs = 5;
   // What confines the agent process ("landlock (…)" or "none: …").
   string isolation = 6;
+  repeated string approvers = 7;
 }
 
 message RootInfo {
@@ -128,6 +133,7 @@ message RootInfo {
   string mode = 3;
   bool chmod = 4;
   uint64 max_file_bytes = 5;
+  string delete = 6;
 }
 
 message ListAgentsResponse {
@@ -329,4 +335,41 @@ message RotateKeyResponse {
   // a second); false while it is still pending (fbhub finishes it when
   // the agent next connects).
   bool completed = 3;
+}
+
+message BeginDeleteFileRequest {
+  string agent_id = 1;
+  string path = 2;
+  bool recursive = 3;
+}
+
+message AllowedCredential {
+  string rp_id = 1;
+  bytes credential_id = 2;
+}
+
+message BeginDeleteFileResponse {
+  bytes nonce = 1;
+  bytes challenge = 2;
+  int64 expires_unix_ms = 3;
+  repeated AllowedCredential allow = 4;
+}
+
+message Approval {
+  bytes credential_id = 1;
+  bytes authenticator_data = 2;
+  bytes client_data_json = 3;
+  bytes signature = 4;
+}
+
+message DeleteFileRequest {
+  string agent_id = 1;
+  string path = 2;
+  bool recursive = 3;
+  bytes nonce = 4;
+  Approval approval = 5;
+}
+
+message DeleteFileResponse {
+  string approved_by = 1;
 }

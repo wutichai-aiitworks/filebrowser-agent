@@ -280,6 +280,9 @@ fn run(config: &Path) -> Res {
     let key = NodeKey::load_file(&cfg.key)?;
     // Refuse to start on a dangerous or unreadable root, before connecting.
     let mut files = Files::load(&cfg.policy, &[cfg.key.as_path(), config])?;
+    files.set_approvals(filebrowser_agent::approve::Approvals::new(
+        cfg.approvers.clone(),
+    ));
     // Sandbox before any thread exists: the runtime's workers inherit it.
     let iso = sandbox::apply(&cfg, config, &files)?;
     files.set_isolation(iso.summary.clone());

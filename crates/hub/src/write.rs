@@ -289,3 +289,132 @@ async fn feed(
         }
     }
 }
+
+/// Deadline of a delete (a recursive one walks and removes a tree).
+pub const DELETE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// P5: the root of `t` must allow passkey deletes (as the agent reported).
+fn deletable(t: &Target) -> Result<(), Status> {
+    let root = t
+        .root
+        .as_deref()
+        .ok_or_else(|| Status::invalid_argument("can't delete /"))?;
+    let ok = t
+        .session
+        .hello
+        .policy
+        .as_ref()
+        .and_then(|p| p.roots.iter().find(|r| r.name == root))
+        .is_some_and(|r| r.mode == "rw" && r.delete == "passkey");
+    if ok {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "agent: refused by the agent policy: delete is disabled for this root",
+        ))
+    }
+}
+
+impl Files {
+    /// P5: asks the agent for a delete challenge. fbhub only relays it;
+    /// the approval is checked by the agent.
+    pub async fn begin_delete(
+        &self,
+        caller: &Caller,
+        r: hp::BeginDeleteFileRequest,
+    ) -> Result<hp::BeginDeleteFileResponse, Status> {
+        let res = async {
+            let t = self.target(&r.agent_id, &r.path)?;
+            deletable(&t)?;
+            let msg = ap::BeginDeleteRequest {
+                path: r.path.clone(),
+                recursive: r.recursive,
+            };
+            let c = t
+                .session
+                .client()
+                .begin_delete(caller.request(msg, UNARY_TIMEOUT))
+                .await
+                .map_err(|s| relay(&r.agent_id, &s))?
+                .into_inner();
+            if c.nonce.len() != 32
+                || c.challenge.len() != 32
+                || c.allow.is_empty()
+                || c.allow.len() > 64
+            {
+                return Err(data_loss("malformed challenge"));
+            }
+            let mut allow = Vec::with_capacity(c.allow.len());
+            for a in c.allow {
+                let rp_ok = !a.rp_id.is_empty()
+                    && a.rp_id.len() <= 253
+                    && a.rp_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+                if !rp_ok || a.credential_id.is_empty() || a.credential_id.len() > 1023 {
+                    return Err(data_loss("malformed allowed credential"));
+                }
+                allow.push(hp::AllowedCredential {
+                    rp_id: a.rp_id,
+                    credential_id: a.credential_id,
+                });
+            }
+            Ok(hp::BeginDeleteFileResponse {
+                nonce: c.nonce,
+                challenge: c.challenge,
+                expires_unix_ms: c.expires_unix_ms,
+                allow,
+            })
+        }
+        .await;
+        caller.audit(&r.agent_id, "delete-begin", &r.path, outcome(&res), 0);
+        res
+    }
+
+    /// P5: forwards a passkey-approved delete to the agent.
+    pub async fn delete(
+        &self,
+        caller: &Caller,
+        r: hp::DeleteFileRequest,
+    ) -> Result<hp::DeleteFileResponse, Status> {
+        let res = async {
+            let t = self.target(&r.agent_id, &r.path)?;
+            deletable(&t)?;
+            let a = r.approval.clone().unwrap_or_default();
+            let msg = ap::DeleteRequest {
+                path: r.path.clone(),
+                recursive: r.recursive,
+                nonce: r.nonce.clone(),
+                approval: Some(ap::Approval {
+                    credential_id: a.credential_id,
+                    authenticator_data: a.authenticator_data,
+                    client_data_json: a.client_data_json,
+                    signature: a.signature,
+                }),
+            };
+            let d = t
+                .session
+                .client()
+                .delete(caller.request(msg, DELETE_TIMEOUT))
+                .await
+                .map_err(|s| relay(&r.agent_id, &s))?
+                .into_inner();
+            let who: String = d
+                .approved_by
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            Ok(hp::DeleteFileResponse { approved_by: who })
+        }
+        .await;
+        caller.audit(
+            &r.agent_id,
+            "delete",
+            &format!("{} recursive={}", r.path, r.recursive),
+            outcome(&res),
+            0,
+        );
+        res
+    }
+}

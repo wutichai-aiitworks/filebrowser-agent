@@ -27,6 +27,7 @@ use fbagent_core::identity::Pin;
 use crate::files::{self, Caller};
 use crate::h2::{self, H2Channel};
 use crate::hub::{Hub, HubError};
+use crate::pb::hub as fbhub_pb;
 use crate::pb::hub::hub_client::HubClient;
 use crate::pb::hub::hub_server::{Hub as HubApi, HubServer};
 use crate::pb::hub::{
@@ -429,6 +430,28 @@ impl HubApi for ControlService {
             new_pin: pin.to_string(),
             completed,
         }))
+    }
+
+    async fn begin_delete(
+        &self,
+        req: Request<fbhub_pb::BeginDeleteFileRequest>,
+    ) -> Result<Response<fbhub_pb::BeginDeleteFileResponse>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .begin_delete(&c, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn delete(
+        &self,
+        req: Request<fbhub_pb::DeleteFileRequest>,
+    ) -> Result<Response<fbhub_pb::DeleteFileResponse>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .delete(&c, req.into_inner())
+            .await
+            .map(Response::new)
     }
 
     async fn put(

@@ -26,11 +26,12 @@ pub mod pb {
 
 use pb::agent_server::Agent;
 use pb::{
-    ChmodRequest, DirChunk, EnrollRequest, EnrollResponse, EnrollResultRequest,
-    EnrollResultResponse, FileInfo, HeartbeatEvent, HeartbeatRequest, HelloRequest, HelloResponse,
-    OpenChunk, OpenRequest, OpenTrailer, PathRequest, PutMsg, PutTrailer, RealPathResponse,
-    RenameRequest, RevokeRequest, RevokeResponse, RotateCommitRequest, RotateCommitResponse,
-    RotateRequest, RotateResponse, open_chunk,
+    BeginDeleteRequest, BeginDeleteResponse, ChmodRequest, DeleteRequest, DeleteResponse, DirChunk,
+    EnrollRequest, EnrollResponse, EnrollResultRequest, EnrollResultResponse, FileInfo,
+    HeartbeatEvent, HeartbeatRequest, HelloRequest, HelloResponse, OpenChunk, OpenRequest,
+    OpenTrailer, PathRequest, PutMsg, PutTrailer, RealPathResponse, RenameRequest, RevokeRequest,
+    RevokeResponse, RotateCommitRequest, RotateCommitResponse, RotateRequest, RotateResponse,
+    open_chunk,
 };
 
 use crate::files::{self, Files, FsError};
@@ -356,6 +357,7 @@ pub fn status_of(e: FsError) -> Status {
         FsError::Integrity => Status::data_loss(msg),
         FsError::Aborted => Status::cancelled(msg),
         FsError::Invalid(_) => Status::invalid_argument(msg),
+        FsError::Approval(_) => Status::permission_denied(msg),
         FsError::Io(err) => {
             tracing::warn!(error = %err, "file operation i/o error");
             Status::internal(msg)
@@ -729,6 +731,71 @@ impl Agent for AgentService {
         tracing::warn!(rpc = "RotateCommit", key = %pending.pin(), "key rotated");
         self.emit(Event::Rotated);
         Ok(Response::new(RotateCommitResponse {}))
+    }
+
+    /// P5: a challenge for deleting `path`, after checking the delete would
+    /// be allowed at all (so nobody is asked to approve a refusal).
+    async fn begin_delete(
+        &self,
+        req: Request<BeginDeleteRequest>,
+    ) -> Result<Response<BeginDeleteResponse>, Status> {
+        let id = self.agent_id.clone();
+        self.unary(
+            "delete-begin",
+            req,
+            |m| m.path.clone(),
+            move |f, m| {
+                f.delete_target(&m.path)?;
+                let c = f
+                    .approvals()
+                    .begin(&id, &m.path, m.recursive)
+                    .map_err(|e| FsError::Approval(e.to_string()))?;
+                Ok(BeginDeleteResponse {
+                    nonce: c.nonce.to_vec(),
+                    challenge: c.challenge.to_vec(),
+                    expires_unix_ms: c.expires_unix_ms,
+                    allow: c
+                        .allow
+                        .into_iter()
+                        .map(|(rp_id, credential_id)| pb::AllowedCredential {
+                            rp_id,
+                            credential_id,
+                        })
+                        .collect(),
+                })
+            },
+        )
+        .await
+    }
+
+    /// P5: deletes `path` once a listed approver's passkey approved exactly
+    /// this operation.
+    async fn delete(
+        &self,
+        req: Request<DeleteRequest>,
+    ) -> Result<Response<DeleteResponse>, Status> {
+        self.unary(
+            "delete",
+            req,
+            |m| format!("{} recursive={}", m.path, m.recursive),
+            |f, m| {
+                let a = m.approval.unwrap_or_default();
+                let assertion = crate::approve::Assertion {
+                    credential_id: a.credential_id,
+                    authenticator_data: a.authenticator_data,
+                    client_data_json: a.client_data_json,
+                    signature: a.signature,
+                };
+                let who = f
+                    .approvals()
+                    .verify(&m.path, m.recursive, &m.nonce, &assertion)
+                    .map_err(|e| FsError::Approval(e.to_string()))?;
+                let n = f.delete(&m.path, m.recursive)?;
+                tracing::warn!(target: "agent-op", op = "delete", path = %m.path, approved_by = %who, n, "deleted with passkey approval");
+                Ok(DeleteResponse { approved_by: who })
+            },
+        )
+        .await
     }
 }
 

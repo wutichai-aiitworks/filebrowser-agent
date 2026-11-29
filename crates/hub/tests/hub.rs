@@ -558,6 +558,20 @@ impl apb::agent_server::Agent for Liar {
     ) -> Result<Response<apb::RotateCommitResponse>, Status> {
         Err(Status::unimplemented("no"))
     }
+
+    async fn begin_delete(
+        &self,
+        _: Request<apb::BeginDeleteRequest>,
+    ) -> Result<Response<apb::BeginDeleteResponse>, Status> {
+        Err(Status::unimplemented("no"))
+    }
+
+    async fn delete(
+        &self,
+        _: Request<apb::DeleteRequest>,
+    ) -> Result<Response<apb::DeleteResponse>, Status> {
+        Err(Status::unimplemented("no"))
+    }
 }
 
 /// Serves `liar` as an enrolled agent; resolves when the hub drops it.

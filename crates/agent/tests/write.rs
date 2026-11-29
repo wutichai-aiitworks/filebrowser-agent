@@ -34,6 +34,7 @@ fn root(name: &str, path: &Path, mode: Mode, chmod: bool, max: u64) -> Root {
         allow_dangerous_root: false,
         chmod,
         max_file_bytes: max,
+        delete: Default::default(),
     }
 }
 

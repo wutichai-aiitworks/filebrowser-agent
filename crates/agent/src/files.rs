@@ -96,6 +96,8 @@ pub enum FsError {
     Aborted,
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("{0}")]
+    Approval(String),
     #[error("i/o error on the agent")]
     Io(#[source] io::Error),
 }
@@ -166,6 +168,7 @@ pub(crate) struct Root {
     pub(crate) mode: Mode,
     pub(crate) chmod: bool,
     pub(crate) max_file_bytes: u64,
+    pub(crate) delete: crate::config::Delete,
     pub(crate) dir: Dir,
 }
 
@@ -198,6 +201,8 @@ pub struct Files {
     pacer: Pacer,
     /// What the sandbox achieved (P4), reported in Hello.
     isolation: String,
+    /// P5: passkey approvers and challenges in flight.
+    approvals: crate::approve::Approvals,
 }
 
 impl std::fmt::Debug for Files {
@@ -235,6 +240,7 @@ impl Files {
             permits: Arc::new(Semaphore::new(p.limits.max_streams as usize)),
             pacer: Pacer::new(p.limits.max_bandwidth_bps),
             isolation: "none: not sandboxed".into(),
+            approvals: crate::approve::Approvals::default(),
         })
     }
 
@@ -280,6 +286,7 @@ impl Files {
                 mode: r.mode,
                 chmod: r.chmod,
                 max_file_bytes: r.max_file_bytes,
+                delete: r.delete,
                 dir,
             });
         }
@@ -298,6 +305,7 @@ impl Files {
                     mode: r.mode.as_str().to_string(),
                     chmod: r.chmod,
                     max_file_bytes: r.max_file_bytes,
+                    delete: r.delete.as_str().to_string(),
                 })
                 .collect(),
             max_streams: self.limits.max_streams,
@@ -305,7 +313,17 @@ impl Files {
             rpc_timeout_secs: self.limits.rpc_timeout_secs,
             deny_globs: self.deny_src.clone(),
             isolation: self.isolation.clone(),
+            approvers: self.approvals.names(),
         }
+    }
+
+    /// P5: the passkey approvers for deletes.
+    pub fn set_approvals(&mut self, a: crate::approve::Approvals) {
+        self.approvals = a;
+    }
+
+    pub fn approvals(&self) -> &crate::approve::Approvals {
+        &self.approvals
     }
 
     /// Records what the sandbox achieved, for Hello.

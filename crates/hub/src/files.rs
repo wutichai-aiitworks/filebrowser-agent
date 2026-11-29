@@ -177,6 +177,7 @@ pub fn policy(p: Option<&ap::Policy>) -> Option<hp::Policy> {
                 mode: cut(&r.mode),
                 chmod: r.chmod,
                 max_file_bytes: r.max_file_bytes,
+                delete: cut(&r.delete),
             })
             .collect(),
         max_streams: p.max_streams,
@@ -184,6 +185,7 @@ pub fn policy(p: Option<&ap::Policy>) -> Option<hp::Policy> {
         rpc_timeout_secs: p.rpc_timeout_secs,
         deny_globs: p.deny_globs.iter().take(256).map(|g| cut(g)).collect(),
         isolation: cut(&p.isolation),
+        approvers: p.approvers.iter().take(64).map(|a| cut(a)).collect(),
     })
 }
 

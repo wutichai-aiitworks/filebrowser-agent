@@ -380,6 +380,7 @@ async fn file_access_over_the_control_api() {
                 allow_dangerous_root: false,
                 chmod: false,
                 max_file_bytes: filebrowser_agent::config::DEFAULT_MAX_FILE_BYTES,
+                delete: Default::default(),
             }],
             limits: Limits::default(),
             deny_globs: vec!["**/*.pem".into()],
@@ -538,6 +539,7 @@ async fn writes_over_the_control_api() {
         allow_dangerous_root: false,
         chmod: false,
         max_file_bytes: 64,
+        delete: Default::default(),
     };
     let files = Files::load(
         &Policy {
@@ -719,5 +721,186 @@ async fn writes_over_the_control_api() {
         c.mkdir_all(req("/ro/d")).await.unwrap_err().code(),
         Code::PermissionDenied
     );
+    cancel.cancel();
+}
+
+/// P5 end to end: a delete through the control socket happens only with a
+/// passkey assertion the agent verifies; fbhub alone can't approve one.
+#[tokio::test]
+async fn passkey_delete_over_the_control_api() {
+    use aws_lc_rs::digest;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    use data_encoding::{BASE64, BASE64URL_NOPAD};
+    use fbhub::pb::hub::{Approval, BeginDeleteFileRequest, DeleteFileRequest};
+    use filebrowser_agent::approve::{Approvals, P256_SPKI_PREFIX, RawApprover};
+    use filebrowser_agent::config::{Delete, Limits, Mode, Policy, Root};
+    use filebrowser_agent::files::Files;
+
+    let data = tempfile::tempdir().unwrap();
+    let base = data.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("del")).unwrap();
+    std::fs::create_dir_all(base.join("keep")).unwrap();
+    for f in ["del/a.txt", "del/b.txt", "keep/c.txt"] {
+        std::fs::write(base.join(f), "x").unwrap();
+    }
+    let root = |name: &str, delete| Root {
+        name: name.into(),
+        path: base.join(name),
+        mode: Mode::Rw,
+        allow_dangerous_root: false,
+        chmod: false,
+        max_file_bytes: 1 << 20,
+        delete,
+    };
+    let mut files = Files::load(
+        &Policy {
+            roots: vec![root("del", Delete::Passkey), root("keep", Delete::Never)],
+            limits: Limits::default(),
+            deny_globs: vec![],
+        },
+        &[],
+    )
+    .unwrap();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+        .unwrap();
+    let pk = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+    let cred = b"passkey-credential-1".to_vec();
+    let approver = RawApprover {
+        name: "alice".into(),
+        credential_id: BASE64URL_NOPAD.encode(&cred),
+        public_key: BASE64.encode(&[&P256_SPKI_PREFIX[..], pk.public_key().as_ref()].concat()),
+        rp_id: "localhost".into(),
+        origins: vec!["http://localhost:8080".into()],
+    }
+    .parse()
+    .unwrap();
+    files.set_approvals(Approvals::new(vec![approver]));
+
+    let ak = NodeKey::generate().unwrap();
+    let hub = hub(&[ak.pin()]);
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap().to_string();
+    let h = hub.clone();
+    tokio::spawn(async move { h.serve(ln).await });
+    let (_dir, sock, uid) = sock_dir();
+    let ctl = control::bind(ControlConfig {
+        socket: sock.clone(),
+        allow_uids: vec![uid],
+    })
+    .unwrap();
+    let cancel = CancellationToken::new();
+    tokio::spawn(ctl.serve(hub.clone(), cancel.clone()));
+    let a = Agent::new(addr, hub.pin().clone(), &ak, "v".into())
+        .unwrap()
+        .with_files(Arc::new(files));
+    let ac = cancel.clone();
+    tokio::spawn(async move { a.run(ac).await });
+    let id = ak.pin().agent_id();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while hub.session(&id).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut c = control::connect(&sock).await.unwrap();
+
+    // A browser's assertion for `challenge`, from the approver's passkey.
+    let assert = |challenge: &[u8]| {
+        let cdj = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"http://localhost:8080","crossOrigin":false}}"#,
+            BASE64URL_NOPAD.encode(challenge)
+        )
+        .into_bytes();
+        let mut ad = digest::digest(&digest::SHA256, b"localhost")
+            .as_ref()
+            .to_vec();
+        ad.extend([0x05, 0, 0, 0, 1]);
+        let mut msg = ad.clone();
+        msg.extend_from_slice(digest::digest(&digest::SHA256, &cdj).as_ref());
+        Approval {
+            credential_id: cred.clone(),
+            authenticator_data: ad,
+            client_data_json: cdj,
+            signature: pk
+                .sign(&SystemRandom::new(), &msg)
+                .unwrap()
+                .as_ref()
+                .to_vec(),
+        }
+    };
+    let begin = |p: &str| BeginDeleteFileRequest {
+        agent_id: id.clone(),
+        path: p.into(),
+        recursive: false,
+    };
+    let del = |p: &str, nonce: Vec<u8>, approval| DeleteFileRequest {
+        agent_id: id.clone(),
+        path: p.into(),
+        recursive: false,
+        nonce,
+        approval,
+    };
+
+    let ch = c
+        .begin_delete(begin("/del/a.txt"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ch.allow[0].rp_id, "localhost");
+    let ok = c
+        .delete(del(
+            "/del/a.txt",
+            ch.nonce.clone(),
+            Some(assert(&ch.challenge)),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ok.approved_by, "alice");
+    assert!(!base.join("del/a.txt").exists());
+
+    // fbhub (or anyone without the passkey) can't approve: forged, replayed,
+    // or no approval at all.
+    let ch = c
+        .begin_delete(begin("/del/b.txt"))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut forged = assert(&ch.challenge);
+    forged.signature[8] ^= 1;
+    let e = c
+        .delete(del("/del/b.txt", ch.nonce.clone(), Some(forged)))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied, "{e:?}");
+    let e = c
+        .delete(del(
+            "/del/b.txt",
+            ch.nonce.clone(),
+            Some(assert(&ch.challenge)),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.code(),
+        Code::PermissionDenied,
+        "nonce spent by the failed attempt"
+    );
+    let e = c
+        .delete(del("/del/b.txt", vec![0; 32], None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    assert!(base.join("del/b.txt").exists());
+    let e = c.begin_delete(begin("/keep/c.txt")).await.unwrap_err();
+    assert_eq!(
+        e.code(),
+        Code::PermissionDenied,
+        "root without delete = passkey"
+    );
+    assert!(base.join("keep/c.txt").exists());
     cancel.cancel();
 }

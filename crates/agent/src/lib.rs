@@ -4,6 +4,7 @@
 //! Design and threat model: `filebrowser/docs/features/agents.md`.
 
 pub mod agent;
+pub mod approve;
 pub mod config;
 pub mod files;
 pub mod sandbox;

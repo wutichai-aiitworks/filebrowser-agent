@@ -61,6 +61,8 @@ pub enum ConfigError {
     Limits(String),
     #[error("deny.globs: {0}")]
     Deny(String),
+    #[error("approvers: {0}")]
+    Approvers(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +78,29 @@ struct Raw {
     deny: RawDeny,
     #[serde(default)]
     sandbox: RawSandbox,
+    /// P5: people whose passkeys may approve deletes.
+    #[serde(default)]
+    approvers: Vec<crate::approve::RawApprover>,
+}
+
+/// P5: whether a root allows delete, and how.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Delete {
+    /// No delete at all (the default).
+    #[default]
+    Never,
+    /// Delete, each approved by an approver's passkey (verified here).
+    Passkey,
+}
+
+impl Delete {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Delete::Never => "never",
+            Delete::Passkey => "passkey",
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -139,6 +164,9 @@ pub struct Root {
     /// P3: cap on one uploaded file.
     #[serde(default = "default_max_file_bytes")]
     pub max_file_bytes: u64,
+    /// P5: delete policy; `passkey` needs mode = "rw" and approvers.
+    #[serde(default)]
+    pub delete: Delete,
 }
 
 /// Default cap on one uploaded file: 2 GiB.
@@ -205,6 +233,8 @@ pub struct Config {
     pub hub_pin: Pin,
     pub policy: Policy,
     pub sandbox: Sandbox,
+    /// P5: passkey approvers (validated).
+    pub approvers: Vec<crate::approve::Approver>,
 }
 
 impl Config {
@@ -228,13 +258,25 @@ impl Config {
             return Err(ConfigError::Address(raw.hub.address));
         }
         let hub_pin = Pin::parse(&raw.hub.pin)?;
+        let approvers = raw
+            .approvers
+            .iter()
+            .map(crate::approve::RawApprover::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ConfigError::Approvers)?;
         let policy = policy(raw.roots, &raw.limits, raw.deny.globs)?;
+        if policy.roots.iter().any(|r| r.delete == Delete::Passkey) && approvers.is_empty() {
+            return Err(ConfigError::Approvers(
+                "delete = \"passkey\" needs at least one [[approvers]] entry".into(),
+            ));
+        }
         Ok(Self {
             key: raw.key,
             hub_address: raw.hub.address,
             hub_pin,
             policy,
             sandbox: raw.sandbox.landlock.unwrap_or_default(),
+            approvers,
         })
     }
 }
@@ -250,6 +292,12 @@ fn check_root(r: &Root) -> Result<(), ConfigError> {
     if r.max_file_bytes == 0 {
         return Err(ConfigError::Roots(format!(
             "{}: max_file_bytes must be at least 1",
+            r.name
+        )));
+    }
+    if r.delete == Delete::Passkey && r.mode != Mode::Rw {
+        return Err(ConfigError::Roots(format!(
+            "{}: delete = \"passkey\" needs mode = \"rw\"",
             r.name
         )));
     }

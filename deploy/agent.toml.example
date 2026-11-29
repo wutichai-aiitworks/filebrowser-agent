@@ -29,6 +29,8 @@ mode = "ro"                   # the default; "rw" must be explicit
 # path = "/srv/www"
 # mode = "rw"
 # chmod = false                # true allows permission bits 0-0777 only
+# delete = "never"             # P5: "passkey" allows delete, each one approved
+#                              # by an [[approvers]] passkey (verified here)
 # max_file_bytes = 2147483648  # cap on one upload (default 2 GiB)
 
 [limits]                      # all optional; these are the defaults
@@ -49,3 +51,14 @@ globs = ["**/.ssh", "**/.ssh/**", "**/*.pem", "**/*.key", "**/.env", "**/.env.*"
 #   "best-effort"  run anyway and report "reduced isolation" (the default)
 #   "off"          don't sandbox
 landlock = "required"
+
+# P5: people whose passkeys may approve deletes on roots with
+# delete = "passkey". Register a passkey in filebrowser (Settings > Agents >
+# Approver passkeys) and paste the snippet it shows. The agent verifies every
+# approval itself, so a compromised filebrowser or fbhub can't delete.
+# [[approvers]]
+# name = "alice"
+# credential_id = "…"          # base64url, from filebrowser
+# public_key = "MFkwEwYH…"     # base64 SubjectPublicKeyInfo (ES256 or Ed25519)
+# rp_id = "files.example.com"  # filebrowser's host
+# origins = ["https://files.example.com"]

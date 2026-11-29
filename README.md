@@ -19,7 +19,7 @@ Everything in this repo is **Rust**. Design and threat model:
 filebrowser is Go, so it doesn't link Rust code. It talks to fbhub through
 a client generated from [`proto/hub/v1/hub.proto`](proto/hub/v1/hub.proto).
 
-**Status: P4 (hardening).** P0 delivered identity, mutual
+**Status: P5 (passkey-approved delete and the remaining hardening).** P0 delivered identity, mutual
 pinning, the reverse gRPC session, Hello, Heartbeat with liveness
 enforcement and the control API (`Status`, `ListAgents`, `Disconnect`). P1
 added one-time enrollment tokens, the pending → approve → revoke lifecycle
@@ -200,6 +200,27 @@ a live parent-swap race; none may leave a trace inside or outside the root.
   `install.sh` checks its internal manifest, installs binaries, users,
   units and example configs, never overwrites an edited file, and starts
   nothing.
+
+## Passkey-approved delete (P5)
+
+Delete exists only on roots with `delete = "passkey"`, and every delete
+must be approved by a person whose passkey public key root listed in
+agent.toml (`[[approvers]]`). The **agent** verifies the approval, so a
+compromised filebrowser or fbhub can ask for a delete but never approve
+one.
+
+- `BeginDelete` returns a single-use nonce (2 min) and the WebAuthn
+  challenge `SHA-256(intent)`; the intent names the agent, operation, path,
+  recursion, nonce and expiry, so one signature approves exactly one delete.
+- `Delete` spends the nonce, then checks the credential is a listed
+  approver, `clientDataJSON` (type, challenge, an allowed origin, not
+  cross-origin), the authenticator data (RP ID hash; user present and user
+  verified), and the ES256/Ed25519 signature over
+  `authenticatorData ‖ SHA-256(clientDataJSON)`.
+- A recursive delete walks the tree first (links not followed) and is
+  refused, removing nothing, if anything inside is denied or is the agent's
+  own key or config. Links are removed as links.
+- The audit line names the approver.
 
 ## Try it locally
 

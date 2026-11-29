@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use aws_lc_rs::digest;
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{
     Dir, File, MetadataExt, OpenOptions, OpenOptionsExt, Permissions, PermissionsExt,
 };
@@ -281,6 +281,80 @@ impl Files {
             .map_err(io_err)?;
         let md = dir.symlink_metadata(name).map_err(io_err)?;
         Ok(info(path::parse(p)?.name(), &md))
+    }
+}
+
+/// Cap on entries a recursive delete may remove (walked first).
+pub const MAX_DELETE_ENTRIES: u64 = 100_000;
+
+impl Files {
+    /// P5: where `p` may be deleted from: an "rw" root with
+    /// delete = "passkey", not a root itself, not denied. Checked before a
+    /// challenge is issued and again (with the tree walk) before deleting.
+    pub fn delete_target(&self, p: &str) -> Result<(Dir, String, String), FsError> {
+        let t = self.target(p)?;
+        if t.root.delete != crate::config::Delete::Passkey {
+            return Err(FsError::Denied("delete is disabled for this root"));
+        }
+        let md = t.parent.symlink_metadata(&t.name).map_err(io_err)?;
+        self.not_protected(&md)?;
+        Ok((t.parent, t.name, t.vpath))
+    }
+
+    /// Counts what a recursive delete of `name` would remove, refusing
+    /// anything denied or protected. Symlinks are counted, never followed.
+    fn walk_for_delete(
+        &self,
+        dir: &Dir,
+        name: &str,
+        vpath: &str,
+        seen: &mut u64,
+    ) -> Result<(), FsError> {
+        *seen += 1;
+        if *seen > MAX_DELETE_ENTRIES {
+            return Err(FsError::Invalid("too many entries to delete at once"));
+        }
+        self.check_deny(vpath)?;
+        let md = dir.symlink_metadata(name).map_err(io_err)?;
+        self.not_protected(&md)?;
+        if !md.is_dir() {
+            return Ok(());
+        }
+        let sub = dir.open_dir_nofollow(name).map_err(io_err)?;
+        for e in sub.entries().map_err(io_err)? {
+            let e = e.map_err(io_err)?;
+            let n = e.file_name();
+            let n = n.to_str().ok_or(FsError::Denied(
+                "a name inside can't be shown; delete refused",
+            ))?;
+            self.walk_for_delete(&sub, n, &path::join(vpath, n), seen)?;
+        }
+        Ok(())
+    }
+
+    /// P5: deletes `p` (a directory only if empty, unless `recursive`).
+    /// Call only after the passkey approval verified. Returns the number
+    /// of entries removed.
+    pub fn delete(&self, p: &str, recursive: bool) -> Result<u64, FsError> {
+        let (parent, name, vpath) = self.delete_target(p)?;
+        let md = parent.symlink_metadata(&name).map_err(io_err)?;
+        let mut n = 1;
+        let res = if md.is_dir() && recursive {
+            n = 0;
+            self.walk_for_delete(&parent, &name, &vpath, &mut n)?;
+            parent.remove_dir_all(&name)
+        } else if md.is_dir() {
+            parent.remove_dir(&name)
+        } else {
+            parent.remove_file(&name)
+        };
+        match res {
+            Ok(()) => Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Err(FsError::Invalid(
+                "the directory is not empty; delete it with its contents",
+            )),
+            Err(e) => Err(io_err(e)),
+        }
     }
 }
 

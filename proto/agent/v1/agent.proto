@@ -82,6 +82,14 @@ service Agent {
   // the new key, both are admitted; afterwards the old one is retired.
   rpc Rotate(RotateRequest) returns (RotateResponse);
   rpc RotateCommit(RotateCommitRequest) returns (RotateCommitResponse);
+
+  // --- P5: delete, approved by a passkey (verified here) ------------------
+  // Only on roots with delete = "passkey". BeginDelete returns a single-use
+  // nonce and the WebAuthn challenge (SHA-256 of the intent: agent, op,
+  // path, recursion, nonce, expiry). Delete carries the assertion a listed
+  // approver's passkey made for it; the control plane can't produce one.
+  rpc BeginDelete(BeginDeleteRequest) returns (BeginDeleteResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
 }
 
 message HelloRequest {
@@ -114,6 +122,8 @@ message Policy {
   // P4: what confines the agent process, e.g. "landlock (abi 6, full)" or
   // "none: …" (reduced isolation). Display only.
   string isolation = 6;
+  // P5: names of the passkey approvers listed in agent.toml.
+  repeated string approvers = 7;
 }
 
 message RootInfo {
@@ -126,6 +136,8 @@ message RootInfo {
   bool chmod = 4;
   // Cap on one Put.
   uint64 max_file_bytes = 5;
+  // P5: "never" or "passkey".
+  string delete = 6;
 }
 
 message HeartbeatRequest {
@@ -269,3 +281,40 @@ message RotateCommitRequest {
 }
 
 message RotateCommitResponse {}
+
+message BeginDeleteRequest {
+  string path = 1;
+  bool recursive = 2;
+}
+
+message AllowedCredential {
+  string rp_id = 1;
+  bytes credential_id = 2;
+}
+
+message BeginDeleteResponse {
+  bytes nonce = 1;
+  // The WebAuthn challenge: SHA-256 of the intent text.
+  bytes challenge = 2;
+  int64 expires_unix_ms = 3;
+  repeated AllowedCredential allow = 4;
+}
+
+message Approval {
+  bytes credential_id = 1;
+  bytes authenticator_data = 2;
+  bytes client_data_json = 3;
+  bytes signature = 4;
+}
+
+message DeleteRequest {
+  string path = 1;
+  bool recursive = 2;
+  bytes nonce = 3;
+  Approval approval = 4;
+}
+
+message DeleteResponse {
+  // Who approved it (the approver's name in agent.toml).
+  string approved_by = 1;
+}
