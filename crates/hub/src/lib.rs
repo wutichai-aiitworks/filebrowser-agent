@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod control;
+pub mod files;
 pub mod h2;
 pub mod hub;
 pub mod registry;

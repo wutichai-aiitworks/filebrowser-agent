@@ -32,7 +32,11 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 CapabilityBoundingSet=
-# P2 adds ReadOnlyPaths= / ReadWritePaths= for the exported roots.
+# Exported roots (agent.toml [[roots]]) are read-only in P2, and
+# ProtectSystem=strict already leaves the filesystem readable. A root under
+# /home needs ProtectHome=read-only instead of yes. Read access itself comes
+# from group membership or ACLs for the fbagent user, never from root.
+# P3 (writes) adds ReadWritePaths= for "rw" roots.
 
 [Install]
 WantedBy=multi-user.target

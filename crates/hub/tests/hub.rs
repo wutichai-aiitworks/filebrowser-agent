@@ -326,6 +326,53 @@ struct Liar {
     beat: Beat,
     /// What it presents when asked to enroll.
     token: Option<apb::EnrollResponse>,
+    /// How it lies about files; `None` answers honestly.
+    file: Option<FileLie>,
+}
+
+/// Ways a compromised agent could try to attack the control plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileLie {
+    BadNames,
+    WrongName,
+    OutsideRoot,
+    BadHash,
+    TooMuch,
+    NoTrailer,
+    NotFile,
+    DataFirst,
+    BigChunk,
+}
+
+fn last(p: &str) -> String {
+    p.rsplit('/').next().unwrap_or("").to_string()
+}
+
+fn lie_info(name: &str, kind: apb::FileKind, size: u64) -> apb::OpenChunk {
+    apb::OpenChunk {
+        part: Some(apb::open_chunk::Part::Info(apb::FileInfo {
+            name: name.into(),
+            kind: kind.into(),
+            size,
+            ..Default::default()
+        })),
+    }
+}
+
+fn lie_data(d: Vec<u8>) -> apb::OpenChunk {
+    apb::OpenChunk {
+        part: Some(apb::open_chunk::Part::Data(d)),
+    }
+}
+
+fn lie_trailer(d: &[u8], sha: Option<Vec<u8>>) -> apb::OpenChunk {
+    let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, d);
+    apb::OpenChunk {
+        part: Some(apb::open_chunk::Part::Trailer(apb::OpenTrailer {
+            bytes: d.len() as u64,
+            sha256: sha.unwrap_or_else(|| sum.as_ref().to_vec()),
+        })),
+    }
 }
 
 #[tonic::async_trait]
@@ -371,6 +418,95 @@ impl apb::agent_server::Agent for Liar {
         _: Request<apb::RevokeRequest>,
     ) -> Result<Response<apb::RevokeResponse>, Status> {
         Err(Status::unimplemented("no"))
+    }
+
+    async fn stat(&self, r: Request<apb::PathRequest>) -> Result<Response<apb::FileInfo>, Status> {
+        let name = if self.file == Some(FileLie::WrongName) {
+            "passwd".to_string()
+        } else {
+            last(&r.get_ref().path)
+        };
+        Ok(Response::new(apb::FileInfo {
+            name,
+            kind: apb::FileKind::File.into(),
+            size: 3,
+            ..Default::default()
+        }))
+    }
+
+    async fn lstat(&self, r: Request<apb::PathRequest>) -> Result<Response<apb::FileInfo>, Status> {
+        self.stat(r).await
+    }
+
+    async fn real_path(
+        &self,
+        r: Request<apb::PathRequest>,
+    ) -> Result<Response<apb::RealPathResponse>, Status> {
+        let path = if self.file == Some(FileLie::OutsideRoot) {
+            "/other/x".to_string()
+        } else {
+            r.into_inner().path
+        };
+        Ok(Response::new(apb::RealPathResponse { path }))
+    }
+
+    type ReadDirStream = tokio_stream::Iter<std::vec::IntoIter<Result<apb::DirChunk, Status>>>;
+
+    async fn read_dir(
+        &self,
+        _: Request<apb::PathRequest>,
+    ) -> Result<Response<Self::ReadDirStream>, Status> {
+        let names: &[&str] = if self.file == Some(FileLie::BadNames) {
+            &["ok", "a/b", "..", "x\n", ""]
+        } else {
+            &["ok"]
+        };
+        let entries = names
+            .iter()
+            .map(|n| apb::FileInfo {
+                name: (*n).into(),
+                kind: apb::FileKind::File.into(),
+                ..Default::default()
+            })
+            .collect();
+        let chunk = apb::DirChunk {
+            entries,
+            ..Default::default()
+        };
+        Ok(Response::new(tokio_stream::iter(vec![Ok(chunk)])))
+    }
+
+    type OpenStream = tokio_stream::Iter<std::vec::IntoIter<Result<apb::OpenChunk, Status>>>;
+
+    async fn open(
+        &self,
+        r: Request<apb::OpenRequest>,
+    ) -> Result<Response<Self::OpenStream>, Status> {
+        use apb::FileKind::{Dir, File};
+        let n = last(&r.get_ref().path);
+        let abc = b"abc".to_vec();
+        let big = vec![0u8; 300 << 10];
+        let msgs = match self.file {
+            Some(FileLie::BadHash) => vec![
+                lie_info(&n, File, 3),
+                lie_data(abc.clone()),
+                lie_trailer(&abc, Some(vec![0; 32])),
+            ],
+            Some(FileLie::TooMuch) => vec![lie_info(&n, File, 3), lie_data(b"abcd".to_vec())],
+            Some(FileLie::NoTrailer) => vec![lie_info(&n, File, 3), lie_data(abc)],
+            Some(FileLie::NotFile) => vec![lie_info(&n, Dir, 0)],
+            Some(FileLie::DataFirst) => vec![lie_data(abc)],
+            Some(FileLie::BigChunk) => vec![lie_info(&n, File, big.len() as u64), lie_data(big)],
+            Some(FileLie::WrongName) => vec![lie_info("passwd", File, 3)],
+            _ => vec![
+                lie_info(&n, File, 3),
+                lie_data(abc.clone()),
+                lie_trailer(&abc, None),
+            ],
+        };
+        Ok(Response::new(tokio_stream::iter(
+            msgs.into_iter().map(Ok).collect::<Vec<_>>(),
+        )))
     }
 }
 
@@ -422,6 +558,7 @@ async fn hub_verifies_hello() {
             hello,
             beat: Beat::Silent,
             token: None,
+            file: None,
         };
         tokio::time::timeout(WAIT, serve_liar(&addr, &hub, &ak, liar).await)
             .await
@@ -440,6 +577,7 @@ async fn heartbeat_refused_or_silent_closes_session() {
             hello: truthful(&ak),
             beat,
             token: None,
+            file: None,
         };
         let served = serve_liar(&addr, &hub, &ak, liar).await;
         if matches!(beat, Beat::Silent) {
@@ -536,6 +674,7 @@ async fn hostile_enrollment_attempts() {
         },
         beat: Beat::Silent,
         token: Some(presented.clone()),
+        file: None,
     };
     tokio::time::timeout(WAIT, serve_liar_with(&addr, enroll_client(&ak), liar).await)
         .await
@@ -556,6 +695,7 @@ async fn hostile_enrollment_attempts() {
         hello: truthful(&ak),
         beat: Beat::Silent,
         token: Some(wrong),
+        file: None,
     };
     tokio::time::timeout(WAIT, serve_liar_with(&addr, enroll_client(&ak), liar).await)
         .await
@@ -571,4 +711,142 @@ async fn hostile_enrollment_attempts() {
     // 3. With no token outstanding, the enrollment window is closed and an
     //    unknown key is refused in the TLS handshake itself.
     assert!(!probe(&addr, enroll_client(&key())).await);
+}
+
+// ---- the hub distrusts what agents return about files ---------------------
+
+async fn open_all(f: &fbhub::files::Files, id: &str) -> Result<Vec<u8>, Status> {
+    use tokio_stream::StreamExt;
+    let caller = fbhub::files::Caller {
+        user: "admin".into(),
+        req: "r1".into(),
+    };
+    let mut st = f
+        .open(
+            caller,
+            fbhub::pb::hub::OpenFileRequest {
+                agent_id: id.into(),
+                path: "/r/f.txt".into(),
+                offset: 0,
+                limit: 0,
+            },
+        )
+        .await?;
+    let mut data = Vec::new();
+    let mut trailer = false;
+    while let Some(m) = st.next().await {
+        match m?.part.unwrap() {
+            fbhub::pb::hub::open_chunk::Part::Data(d) => data.extend(d),
+            fbhub::pb::hub::open_chunk::Part::Trailer(_) => trailer = true,
+            fbhub::pb::hub::open_chunk::Part::Info(_) => {}
+        }
+    }
+    assert!(
+        trailer,
+        "a stream that ends cleanly carries a verified trailer"
+    );
+    Ok(data)
+}
+
+#[tokio::test]
+async fn hub_rejects_hostile_file_answers() {
+    use tokio_stream::StreamExt;
+    let ak = key();
+    let id = ak.pin().agent_id();
+    let (hub, addr) = start_hub(loopback(), &[ak.pin()], None).await;
+    let f = fbhub::files::Files::new(hub.clone());
+    let caller = || fbhub::files::Caller {
+        user: "admin".into(),
+        req: "r1".into(),
+    };
+    let req = |p: &str| fbhub::pb::hub::FileRequest {
+        agent_id: id.clone(),
+        path: p.into(),
+    };
+
+    // Before the agent connects, and for bad input, nothing is forwarded.
+    assert_eq!(
+        f.stat(&caller(), req("/r/f.txt")).await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(
+        f.stat(&caller(), req("/r/../etc"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    let bad_id = fbhub::pb::hub::FileRequest {
+        agent_id: "x".into(),
+        path: "/r".into(),
+    };
+    assert_eq!(
+        f.stat(&caller(), bad_id).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+
+    let mut prev: Option<Arc<Session>> = None;
+    for lie in [
+        None,
+        Some(FileLie::BadNames),
+        Some(FileLie::WrongName),
+        Some(FileLie::OutsideRoot),
+        Some(FileLie::BadHash),
+        Some(FileLie::TooMuch),
+        Some(FileLie::NoTrailer),
+        Some(FileLie::NotFile),
+        Some(FileLie::DataFirst),
+        Some(FileLie::BigChunk),
+    ] {
+        let liar = Liar {
+            hello: truthful(&ak),
+            beat: Beat::Silent,
+            token: None,
+            file: lie,
+        };
+        let conn = serve_liar(&addr, &hub, &ak, liar).await;
+        let s = wait_session(&hub, &id, prev.as_ref()).await;
+        let data_loss =
+            |r: Result<Vec<u8>, Status>| r.is_err_and(|e| e.code() == tonic::Code::DataLoss);
+        match lie {
+            None => {
+                assert_eq!(
+                    f.stat(&caller(), req("/r/f.txt")).await.unwrap().name,
+                    "f.txt"
+                );
+                assert_eq!(
+                    f.real_path(&caller(), req("/r/f.txt")).await.unwrap().path,
+                    "/r/f.txt"
+                );
+                assert_eq!(open_all(&f, &id).await.unwrap(), b"abc");
+            }
+            Some(FileLie::BadNames) => {
+                let mut st = f.read_dir(caller(), req("/r")).await.unwrap();
+                let c = st.next().await.unwrap().unwrap();
+                assert_eq!(c.entries.len(), 1, "only the valid name passes");
+                assert_eq!(c.entries[0].name, "ok");
+                assert_eq!(c.skipped, 4);
+            }
+            Some(FileLie::WrongName) => {
+                assert_eq!(
+                    f.stat(&caller(), req("/r/f.txt")).await.unwrap_err().code(),
+                    tonic::Code::DataLoss
+                );
+                assert!(data_loss(open_all(&f, &id).await));
+            }
+            Some(FileLie::OutsideRoot) => {
+                assert_eq!(
+                    f.real_path(&caller(), req("/r/f.txt"))
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::DataLoss
+                );
+            }
+            Some(_) => assert!(data_loss(open_all(&f, &id).await), "{lie:?} passed"),
+        }
+        s.close();
+        let _ = tokio::time::timeout(WAIT, conn).await;
+        prev = Some(s);
+    }
 }

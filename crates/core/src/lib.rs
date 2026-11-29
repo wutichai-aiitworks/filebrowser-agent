@@ -5,12 +5,14 @@
 //! - [`limits`]: protocol constants and caps both ends enforce.
 //! - [`enroll`]: the one-time enrollment string (`fbe1.…`).
 //! - [`file`]: the hardened reader for root-owned config files.
+//! - [`path`]: the virtual path grammar of file RPCs (P2).
 //!
 //! Design and threat model: `filebrowser/docs/features/agents.md`.
 
 pub mod enroll;
 pub mod file;
 pub mod identity;
+pub mod path;
 pub mod tls;
 
 /// Protocol constants and resource caps, identical on both ends.
@@ -31,4 +33,10 @@ pub mod limits {
     pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
     /// A connection whose ping goes unanswered this long is dropped.
     pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Cap on one `Open` data chunk.
+    pub const MAX_CHUNK_BYTES: usize = 256 << 10;
+    /// Cap on the entries of one directory listing; more are truncated.
+    pub const MAX_DIR_ENTRIES: usize = 100_000;
+    /// Entries per `ReadDir` stream message.
+    pub const DIR_BATCH: usize = 512;
 }

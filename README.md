@@ -19,12 +19,14 @@ Everything in this repo is **Rust**. Design and threat model:
 filebrowser is Go, so it doesn't link Rust code. It talks to fbhub through
 a client generated from [`proto/hub/v1/hub.proto`](proto/hub/v1/hub.proto).
 
-**Status: P1 (enrollment).** P0 delivered identity, mutual pinning, the
-reverse gRPC session, Hello, Heartbeat with liveness enforcement and the
-control API (`Status`, `ListAgents`, `Disconnect`). P1 adds one-time
-enrollment tokens, the pending → approve → revoke lifecycle and the
-persistent registry, which replaces P0's static pin list. File operations
-are P2 (read-only) and P3 (write, with no delete in v1).
+**Status: P2 (read-only file access).** P0 delivered identity, mutual
+pinning, the reverse gRPC session, Hello, Heartbeat with liveness
+enforcement and the control API (`Status`, `ListAgents`, `Disconnect`). P1
+added one-time enrollment tokens, the pending → approve → revoke lifecycle
+and the persistent registry. P2 adds `Stat`, `Lstat`, `RealPath`, `ReadDir`
+and `Open` over a root-owned local policy (`[[roots]]`, `[limits]`,
+`[deny]`), forwarded by fbhub to exactly one agent. Writes are P3 (no
+delete in v1); Landlock and the systemd gate are P4.
 
 ### Agent lifecycle
 
@@ -87,6 +89,50 @@ are P2 (read-only) and P3 (write, with no delete in v1).
   are refused. Release builds use `panic = "abort"` and overflow checks,
   and `unsafe_code` is forbidden.
 
+## File access (P2)
+
+The agent's root-owned `agent.toml` is the final authority: it lists the
+exported roots, limits and deny globs, and nothing in the protocol can
+widen it (see `deploy/agent.toml.example`). The control plane names files
+by a virtual path, `/` for the list of roots and `/<root>/…` inside one.
+
+- **One grammar, three checks.** `fbagent-core::path` refuses anything that
+  `path.Clean` would change, control characters, over-long names or paths,
+  and bad root names. The agent, fbhub and filebrowser all apply it. It is
+  fuzzed with proptest (`crates/core/tests/path_fuzz.rs`).
+- **Jail.** Each root is a `cap-std` directory capability opened at start.
+  Symlinks are resolved by the agent's own resolver: one `lstat`/`readlink`
+  at a time, through the capability, never opening anything, at most 40
+  links, no absolute targets, no `..` above the root. `Dir::canonicalize`
+  isn't used because it opens the final component on platforms without
+  `O_PATH`, which blocks on a FIFO. The operation then runs on the resolved
+  path with the last component not followed.
+- **Deny globs** match the requested *and* the resolved path, so a symlink
+  can't route around them. Denied entries are left out of listings without
+  being counted.
+- **Open** refuses non-regular files (opened `O_NONBLOCK`) and the agent's
+  own key and config by device and inode, so a hard link can't export them.
+  It streams 256 KiB chunks paced to `max_bandwidth_bps`, then a trailer
+  with the byte count and SHA-256.
+- **The control plane distrusts the agent.** fbhub re-validates every name,
+  kind, size and `RealPath` result, caps listings at 100 000, and recomputes
+  the trailer's count and hash, ending the stream with `DATA_LOSS` on any
+  mismatch. filebrowser checks all of it again.
+- **Limits.** `max_streams` concurrent file RPCs (one HTTP/2 stream stays
+  free for the heartbeat), a deadline per call and per chunk, never on an
+  enrollment connection.
+- **Audit.** Every operation logs one `agent-op` line on the agent and one
+  in fbhub, carrying filebrowser's user and request ID (`x-fb-user`,
+  `x-fb-req`), so one click can be traced end to end.
+
+The escape suite (`crates/agent/tests/files.rs`) covers `..`, absolute
+paths, symlinks out (file and directory), a symlink swap race, NUL and
+control characters, non-UTF-8 and long names, FIFOs, hard links to the
+key, deny globs through symlinks and dangerous roots. The hostile-agent
+tests (`crates/hub/tests/hub.rs`) cover bad names, wrong names, `RealPath`
+into another root, bad hashes, extra data, missing trailers, non-files,
+out-of-order and oversized chunks.
+
 ## Try it locally
 
 ```bash
@@ -110,8 +156,11 @@ T=$($B/fbhub token web-1 $S | awk '/^enrollment:/{print $2}')
 $B/filebrowser-agent enroll "$T" --key $d/a.key --config $d/agent.toml   # prints id + fingerprint
 $B/fbhub enrollments $S                                                    # … pending
 $B/fbhub approve <AGENT_ID> <FINGERPRINT> $S
+mkdir $d/data && echo hi > $d/data/a.txt
+printf '\n[[roots]]\nname = "data"\npath = "%s"\n' "$d/data" >> $d/agent.toml
+$B/filebrowser-agent status --config $d/agent.toml                       # shows the root
 $B/filebrowser-agent run --config $d/agent.toml &
-$B/fbhub agents $S
+$B/fbhub agents $S                   # then browse it in filebrowser: Settings > Agents > Browse
 $B/fbhub revoke <AGENT_ID> $S        # the agent deletes $d/a.key and exits 3
 ```
 

@@ -24,18 +24,20 @@ use tonic::{Request, Response, Status};
 
 use fbagent_core::identity::Pin;
 
+use crate::files::{self, Caller};
 use crate::h2::{self, H2Channel};
 use crate::hub::{Hub, HubError};
 use crate::pb::hub::hub_client::HubClient;
 use crate::pb::hub::hub_server::{Hub as HubApi, HubServer};
 use crate::pb::hub::{
     AgentInfo, AgentState as PbState, ApproveRequest, ApproveResponse, CancelTokenRequest,
-    CancelTokenResponse, DisconnectRequest, DisconnectResponse, Enrollment, IssueTokenRequest,
-    IssueTokenResponse, ListAgentsRequest, ListAgentsResponse, ListEnrollmentsRequest,
-    ListEnrollmentsResponse, RevokeRequest, RevokeResponse, StatusRequest, StatusResponse,
-    TokenInfo,
+    CancelTokenResponse, DirChunk, DisconnectRequest, DisconnectResponse, Enrollment, FileInfo,
+    FileRequest, IssueTokenRequest, IssueTokenResponse, ListAgentsRequest, ListAgentsResponse,
+    ListEnrollmentsRequest, ListEnrollmentsResponse, OpenChunk, OpenFileRequest, RealPathResponse,
+    RevokeRequest, RevokeResponse, StatusRequest, StatusResponse, TokenInfo,
 };
 use crate::registry::{AgentRecord, AgentState, MAX_TOKEN_TTL, RegistryError};
+use tokio_stream::wrappers::ReceiverStream;
 
 /// Where and to whom the control API is served.
 #[derive(Debug, Clone)]
@@ -102,9 +104,12 @@ pub fn bind(cfg: ControlConfig) -> Result<ControlListener, ControlError> {
 impl ControlListener {
     /// Serves the control API until `cancel`, then removes the socket.
     pub async fn serve(self, hub: Arc<Hub>, cancel: CancellationToken) {
-        let svc = HubServer::new(ControlService { hub })
-            .max_decoding_message_size(MAX_MSG_BYTES)
-            .max_encoding_message_size(MAX_MSG_BYTES);
+        let svc = HubServer::new(ControlService {
+            files: files::Files::new(hub.clone()),
+            hub,
+        })
+        .max_decoding_message_size(MAX_MSG_BYTES)
+        .max_encoding_message_size(MAX_MSG_BYTES);
         loop {
             let stream = tokio::select! {
                 () = cancel.cancelled() => break,
@@ -165,6 +170,7 @@ pub async fn connect(socket: &Path) -> Result<HubClient<H2Channel>, ControlError
 
 struct ControlService {
     hub: Arc<Hub>,
+    files: files::Files,
 }
 
 /// Maps hub errors to gRPC codes filebrowser can act on.
@@ -247,6 +253,7 @@ impl HubApi for ControlService {
                 hostname: s.hello.hostname.clone(),
                 connected_unix_ms: s.connected_unix_ms,
                 last_heartbeat_unix_ms: s.last_heartbeat_unix_ms(),
+                policy: files::policy(s.hello.policy.as_ref()),
             })
             .collect();
         Ok(Response::new(ListAgentsResponse { agents }))
@@ -346,5 +353,58 @@ impl HubApi for ControlService {
             agent: Some(self.enrollment(rec)),
             was_connected,
         }))
+    }
+
+    async fn stat(&self, req: Request<FileRequest>) -> Result<Response<FileInfo>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .stat(&c, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn lstat(&self, req: Request<FileRequest>) -> Result<Response<FileInfo>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .lstat(&c, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn real_path(
+        &self,
+        req: Request<FileRequest>,
+    ) -> Result<Response<RealPathResponse>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .real_path(&c, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    type ReadDirStream = ReceiverStream<Result<DirChunk, Status>>;
+
+    async fn read_dir(
+        &self,
+        req: Request<FileRequest>,
+    ) -> Result<Response<Self::ReadDirStream>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .read_dir(c, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    type OpenStream = ReceiverStream<Result<OpenChunk, Status>>;
+
+    async fn open(
+        &self,
+        req: Request<OpenFileRequest>,
+    ) -> Result<Response<Self::OpenStream>, Status> {
+        let c = Caller::of(&req);
+        self.files
+            .open(c, req.into_inner())
+            .await
+            .map(Response::new)
     }
 }

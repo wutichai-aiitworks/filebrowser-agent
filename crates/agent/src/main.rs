@@ -19,6 +19,7 @@ use std::process::ExitCode;
 use fbagent_core::enroll::EnrollToken;
 use filebrowser_agent::agent::{Agent, Stopped};
 use filebrowser_agent::config::Config;
+use filebrowser_agent::files::Files;
 use filebrowser_agent::identity::NodeKey;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +27,23 @@ const DEFAULT_KEY: &str = "/var/lib/filebrowser-agent/agent.key";
 const DEFAULT_CONFIG: &str = "/etc/filebrowser-agent/agent.toml";
 const USAGE: &str = "usage: filebrowser-agent <enroll TOKEN|keygen|fingerprint|status|run|version> \
                      [--key PATH] [--config PATH]";
+/// Appended to a freshly enrolled config: nothing is exported until root
+/// uncomments a root, so enrolling never exposes files by itself.
+const ROOTS_TEMPLATE: &str = "
+# Exported trees (none yet). filebrowser sees each as /<name>/...
+# [[roots]]
+# name = \"logs\"
+# path = \"/var/log/app\"
+# mode = \"ro\"                    # the default; P2 serves reads only
+#
+# [limits]
+# max_streams = 4
+# max_bandwidth_bps = 52428800
+# rpc_timeout_secs = 120
+
+[deny]
+globs = [\"**/.ssh\", \"**/.ssh/**\", \"**/*.pem\", \"**/*.key\", \"**/.env\", \"**/.env.*\"]
+";
 /// Exit status after revocation.
 const EXIT_REVOKED: u8 = 3;
 
@@ -119,7 +137,7 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
                 "hub:         {}\nhub pin:     {}",
                 cfg.hub_address, cfg.hub_pin
             )?;
-            Ok(())
+            print_policy(out, &cfg)
         }
         "run" => run(&parse(rest, 0, &["--config"])?.config()),
         "version" => {
@@ -128,6 +146,41 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
         }
         _ => Err(format!("unknown command {cmd:?}\n{USAGE}").into()),
     }
+}
+
+/// The exported roots as configured, and whether the agent would accept
+/// them (the same check `run` does).
+fn print_policy(out: &mut dyn Write, cfg: &Config) -> Res {
+    let p = &cfg.policy;
+    if p.roots.is_empty() {
+        writeln!(
+            out,
+            "roots:       none (nothing is exported; add [[roots]] to the config)"
+        )?;
+    }
+    for r in &p.roots {
+        writeln!(
+            out,
+            "root:        /{} -> {} ({})",
+            r.name,
+            r.path.display(),
+            r.mode.as_str()
+        )?;
+    }
+    let l = &p.limits;
+    writeln!(
+        out,
+        "limits:      {} streams, {} B/s, {} s per call\ndeny:        {}",
+        l.max_streams,
+        l.max_bandwidth_bps,
+        l.rpc_timeout_secs,
+        if p.deny_globs.is_empty() {
+            "-".to_string()
+        } else {
+            p.deny_globs.join(" ")
+        }
+    )?;
+    Ok(())
 }
 
 fn print_identity(out: &mut dyn Write, key: &NodeKey) -> Res {
@@ -181,7 +234,7 @@ fn enroll(token: &str, key_path: &Path, config: &Path, out: &mut dyn Write) -> R
         .map(toml_str)??;
     let text = format!(
         "# Written by `filebrowser-agent enroll`. Owner root:root, mode 0644.\n\
-         key = {key_text}\n\n[hub]\naddress = {}\npin = \"{}\"\n",
+         key = {key_text}\n\n[hub]\naddress = {}\npin = \"{}\"\n{ROOTS_TEMPLATE}",
         toml_str(&token.address)?,
         token.hub_pin
     );
@@ -224,6 +277,8 @@ fn enroll(token: &str, key_path: &Path, config: &Path, out: &mut dyn Write) -> R
 fn run(config: &Path) -> Res {
     let cfg = Config::load(config)?;
     let key = NodeKey::load_file(&cfg.key)?;
+    // Refuse to start on a dangerous or unreadable root, before connecting.
+    let files = std::sync::Arc::new(Files::load(&cfg.policy, &[cfg.key.as_path(), config])?);
     tracing_subscriber::fmt()
         .json()
         .with_writer(std::io::stderr)
@@ -234,8 +289,12 @@ fn run(config: &Path) -> Res {
         cfg.hub_pin,
         &key,
         filebrowser_agent::VERSION.to_string(),
-    )?;
+    )?
+    .with_files(files.clone());
     drop(key); // the TLS config holds what it needs
+    for r in &files.policy().roots {
+        tracing::info!(root = %r.name, path = %r.path, mode = %r.mode, "exporting");
+    }
     let stopped = runtime()?.block_on(async move {
         let cancel = CancellationToken::new();
         let c = cancel.clone();
@@ -336,6 +395,7 @@ mod tests {
             out.contains(&k.pin().agent_id()) && out.contains("10.8.0.1:8443"),
             "{out}"
         );
+        assert!(out.contains("roots:       none"), "{out}");
     }
 
     #[test]

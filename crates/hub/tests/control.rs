@@ -355,3 +355,158 @@ async fn enrollment_over_the_control_api() {
     assert_eq!(again.code(), Code::FailedPrecondition);
     cancel.cancel();
 }
+
+/// P2 end to end: a real agent exporting a real root, through the real
+/// control socket, as filebrowser calls it.
+#[tokio::test]
+async fn file_access_over_the_control_api() {
+    use fbhub::pb::hub::{FileKind, FileRequest, OpenFileRequest, open_chunk};
+    use filebrowser_agent::config::{Limits, Mode, Policy, Root};
+    use filebrowser_agent::files::Files;
+    use tokio_stream::StreamExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/a.txt"), "hello agent").unwrap();
+    std::fs::write(root.join("id.pem"), "nope").unwrap();
+    let files = Files::load(
+        &Policy {
+            roots: vec![Root {
+                name: "data".into(),
+                path: root.clone(),
+                mode: Mode::Ro,
+                allow_dangerous_root: false,
+            }],
+            limits: Limits::default(),
+            deny_globs: vec!["**/*.pem".into()],
+        },
+        &[],
+    )
+    .unwrap();
+
+    let ak = NodeKey::generate().unwrap();
+    let hub = hub(&[ak.pin()]);
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap().to_string();
+    let h = hub.clone();
+    tokio::spawn(async move { h.serve(ln).await });
+    let (_dir, sock, uid) = sock_dir();
+    let ctl = control::bind(ControlConfig {
+        socket: sock.clone(),
+        allow_uids: vec![uid],
+    })
+    .unwrap();
+    let cancel = CancellationToken::new();
+    tokio::spawn(ctl.serve(hub.clone(), cancel.clone()));
+    let a = Agent::new(addr, hub.pin().clone(), &ak, "v".into())
+        .unwrap()
+        .with_files(Arc::new(files));
+    let ac = cancel.clone();
+    tokio::spawn(async move { a.run(ac).await });
+
+    let mut c = control::connect(&sock).await.unwrap();
+    let id = ak.pin().agent_id();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let info = loop {
+        let list = c
+            .list_agents(ListAgentsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        if let Some(a) = list.agents.into_iter().next() {
+            break a;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let policy = info.policy.expect("policy reported");
+    assert_eq!(policy.roots[0].name, "data");
+    assert_eq!(policy.roots[0].mode, "ro");
+    assert_eq!(policy.deny_globs, vec!["**/*.pem".to_string()]);
+
+    let req = |p: &str| {
+        let mut r = tonic::Request::new(FileRequest {
+            agent_id: id.clone(),
+            path: p.into(),
+        });
+        r.metadata_mut()
+            .insert("x-fb-user", "admin".parse().unwrap());
+        r
+    };
+    let mut ls = c.read_dir(req("/")).await.unwrap().into_inner();
+    let top = ls.next().await.unwrap().unwrap();
+    assert_eq!(
+        top.entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["data"]
+    );
+
+    let mut ls = c.read_dir(req("/data")).await.unwrap().into_inner();
+    let mut names = Vec::new();
+    while let Some(m) = ls.next().await {
+        names.extend(m.unwrap().entries.into_iter().map(|e| e.name));
+    }
+    assert_eq!(names, vec!["sub".to_string()], "denied file hidden");
+
+    let st = c.stat(req("/data/sub/a.txt")).await.unwrap().into_inner();
+    assert_eq!((st.size, st.kind), (11, i32::from(FileKind::File)));
+    let e = c.stat(req("/data/id.pem")).await.unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    assert!(
+        e.message()
+            .starts_with("agent: refused by the agent policy"),
+        "{}",
+        e.message()
+    );
+    assert_eq!(
+        c.stat(req("/data/nope")).await.unwrap_err().code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        c.stat(req("/data/../x")).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        c.real_path(req("/data/sub/a.txt"))
+            .await
+            .unwrap()
+            .into_inner()
+            .path,
+        "/data/sub/a.txt"
+    );
+
+    let open = |offset, limit| OpenFileRequest {
+        agent_id: id.clone(),
+        path: "/data/sub/a.txt".into(),
+        offset,
+        limit,
+    };
+    for (off, lim, want) in [(0, 0, &b"hello agent"[..]), (6, 3, &b"age"[..])] {
+        let mut st = c.open(open(off, lim)).await.unwrap().into_inner();
+        let (mut got, mut trailer) = (Vec::new(), None);
+        while let Some(m) = st.next().await {
+            match m.unwrap().part.unwrap() {
+                open_chunk::Part::Info(i) => assert_eq!(i.size, 11),
+                open_chunk::Part::Data(d) => got.extend(d),
+                open_chunk::Part::Trailer(t) => trailer = Some(t),
+            }
+        }
+        assert_eq!(got, want);
+        let t = trailer.expect("trailer");
+        assert_eq!(t.bytes, want.len() as u64);
+        let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, want);
+        assert_eq!(t.sha256, sum.as_ref());
+    }
+    let other = FileRequest {
+        agent_id: "a".repeat(26),
+        path: "/".into(),
+    };
+    assert_eq!(c.stat(other).await.unwrap_err().code(), Code::Unavailable);
+    cancel.cancel();
+}

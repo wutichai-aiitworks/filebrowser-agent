@@ -32,6 +32,25 @@ service Agent {
   // Revoke tells an active agent it was revoked. The agent deletes its key
   // and stops reconnecting. Only the pinned hub can send it.
   rpc Revoke(RevokeRequest) returns (RevokeResponse);
+
+  // --- P2: read-only file access -----------------------------------------
+  // Paths follow the grammar of fbagent-core `path`: "/" lists the roots
+  // the agent's local policy exports, "/<root>/a/b" is inside one. The
+  // agent's policy file is the final authority; nothing here can widen it.
+  // Each call may carry metadata `x-fb-user` and `x-fb-req` (audit only).
+
+  // Stat follows symbolic links (within the root only).
+  rpc Stat(PathRequest) returns (FileInfo);
+  // Lstat never follows the last component.
+  rpc Lstat(PathRequest) returns (FileInfo);
+  // RealPath resolves every component and returns the virtual path.
+  rpc RealPath(PathRequest) returns (RealPathResponse);
+  // ReadDir streams a directory's entries in batches (Lstat semantics),
+  // unsorted, capped at 100 000; the last message says if it was cut.
+  rpc ReadDir(PathRequest) returns (stream DirChunk);
+  // Open streams a regular file: one `info`, then `data` chunks of at most
+  // 256 KiB, then a `trailer` with the byte count and SHA-256 of the data.
+  rpc Open(OpenRequest) returns (stream OpenChunk);
 }
 
 message HelloRequest {
@@ -48,6 +67,27 @@ message HelloResponse {
   string hostname = 6;
   // Agent wall clock, Unix milliseconds, for skew display only.
   int64 time_unix_ms = 7;
+  // The effective local policy (P2), for display. The CP may enforce it
+  // again but can never extend it.
+  Policy policy = 8;
+}
+
+message Policy {
+  repeated RootInfo roots = 1;
+  // Concurrent file RPCs the agent serves; more are refused.
+  uint32 max_streams = 2;
+  // Shared read bandwidth cap; 0 means unlimited.
+  uint64 max_bandwidth_bps = 3;
+  uint32 rpc_timeout_secs = 4;
+  repeated string deny_globs = 5;
+}
+
+message RootInfo {
+  string name = 1;
+  // The host directory, for the admin's information.
+  string path = 2;
+  // "ro" or "rw". P2 serves reads only, whatever the mode.
+  string mode = 3;
 }
 
 message HeartbeatRequest {
@@ -83,3 +123,62 @@ message EnrollResultResponse {}
 message RevokeRequest {}
 
 message RevokeResponse {}
+
+message PathRequest {
+  string path = 1;
+}
+
+enum FileKind {
+  FILE_KIND_UNSPECIFIED = 0;
+  FILE_KIND_FILE = 1;
+  FILE_KIND_DIR = 2;
+  FILE_KIND_SYMLINK = 3;
+  // Devices, sockets, FIFOs: listed, never opened.
+  FILE_KIND_OTHER = 4;
+}
+
+message FileInfo {
+  // The last path component; "" for "/".
+  string name = 1;
+  FileKind kind = 2;
+  uint64 size = 3;
+  // Permission bits only (mode & 0o7777).
+  uint32 mode = 4;
+  int64 mtime_unix_ms = 5;
+}
+
+message RealPathResponse {
+  string path = 1;
+}
+
+message DirChunk {
+  repeated FileInfo entries = 1;
+  // Set on the last message when the listing hit the cap.
+  bool truncated = 2;
+  // Entries left out because their names can't cross the protocol
+  // (not UTF-8, control characters, too long). Denied entries are not
+  // counted: the policy doesn't reveal what it hides.
+  uint32 skipped = 3;
+}
+
+message OpenRequest {
+  string path = 1;
+  // Byte offset to start at.
+  uint64 offset = 2;
+  // At most this many bytes; 0 means to the end of the file.
+  uint64 limit = 3;
+}
+
+message OpenChunk {
+  oneof part {
+    FileInfo info = 1;
+    bytes data = 2;
+    OpenTrailer trailer = 3;
+  }
+}
+
+message OpenTrailer {
+  uint64 bytes = 1;
+  // SHA-256 of exactly the data sent.
+  bytes sha256 = 2;
+}

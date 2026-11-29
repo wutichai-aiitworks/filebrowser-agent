@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
+use crate::files::Files;
 use crate::service::pb::agent_server::AgentServer;
 use crate::service::{AgentService, Event};
 use fbagent_core::enroll::EnrollToken;
@@ -91,6 +92,8 @@ pub struct Agent {
     version: String,
     /// Set when this agent only enrolls.
     enroll: Option<EnrollToken>,
+    /// What sessions serve to the hub (P2).
+    files: Arc<Files>,
 }
 
 impl Agent {
@@ -109,7 +112,15 @@ impl Agent {
             id: key.pin().agent_id(),
             version,
             enroll: None,
+            files: Arc::new(Files::empty()),
         })
+    }
+
+    /// Serves `files` on every session (no roots by default).
+    #[must_use]
+    pub fn with_files(mut self, files: Arc<Files>) -> Self {
+        self.files = files;
+        self
     }
 
     /// An agent that enrolls `key` with `token` (see [`Agent::enroll`]).
@@ -132,6 +143,7 @@ impl Agent {
             id: key.pin().agent_id(),
             version,
             enroll: Some(token),
+            files: Arc::new(Files::empty()),
         })
     }
 
@@ -243,7 +255,9 @@ impl Agent {
         tracing::info!(hub = %self.hub_address, enrolling = self.enroll.is_some(), "connected to control plane");
 
         let (tx, mut rx) = mpsc::channel(4);
-        let mut svc = AgentService::new(self.id.clone(), self.version.clone()).with_events(tx);
+        let mut svc = AgentService::new(self.id.clone(), self.version.clone())
+            .with_events(tx)
+            .with_files(self.files.clone());
         if let Some(token) = &self.enroll {
             svc = svc.enrolling(token.clone());
         }

@@ -9,3 +9,29 @@ key = "/var/lib/filebrowser-agent/agent.key"   # created by enroll (or keygen); 
 address = "10.8.0.1:8443"
 # fbhub's SPKI pin (`fbhub status` or `fbhub fingerprint`); compare it out of band.
 pin = "sha256:REPLACE_WITH_HUB_PIN"
+
+# Exported trees (P2: read-only). filebrowser sees each as /<name>/...
+# Nothing is exported until a root is listed here; nothing in the protocol
+# can add one. The agent refuses to start on a root that contains its own
+# key or config, or that is (or contains) a system directory such as /,
+# /etc, /home or /var, unless allow_dangerous_root = true (never for the
+# key/config case).
+[[roots]]
+name = "logs"                 # [A-Za-z0-9._-], at most 64
+path = "/var/log/app"         # absolute; resolved once at start
+mode = "ro"                   # the default; "rw" must be explicit (writes are P3)
+
+# [[roots]]
+# name = "www"
+# path = "/srv/www"
+
+[limits]                      # all optional; these are the defaults
+max_streams = 4               # concurrent file operations (1-7)
+max_bandwidth_bps = 52428800  # shared read cap, 50 MiB/s; 0 = unlimited
+rpc_timeout_secs = 120        # per call, and per chunk of a stream
+
+[deny]
+# Globs over the virtual path (/<root>/...), checked on the requested path
+# AND on the path after symlinks are resolved. Matches are refused and left
+# out of listings. `*` stays in one component; `**` spans any.
+globs = ["**/.ssh", "**/.ssh/**", "**/*.pem", "**/*.key", "**/.env", "**/.env.*"]

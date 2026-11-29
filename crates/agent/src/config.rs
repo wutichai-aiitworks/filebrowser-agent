@@ -7,7 +7,23 @@
 //! [hub]
 //! address = "10.8.0.1:8443"   # WireGuard / VPN address of fbhub
 //! pin = "sha256:…"
+//!
+//! [[roots]]                    # P2: exported trees, seen as /<name>/…
+//! name = "logs"
+//! path = "/var/log/app"
+//! mode = "ro"                  # "ro" (default) | "rw"; P2 serves reads only
+//!
+//! [limits]                     # all optional
+//! max_streams = 4              # concurrent file RPCs (1-7)
+//! max_bandwidth_bps = 52428800 # shared read cap; 0 = unlimited
+//! rpc_timeout_secs = 120
+//!
+//! [deny]                       # globs over /<root>/… paths, applied after roots
+//! globs = ["**/.ssh", "**/.ssh/**", "**/*.pem", "**/.env*"]
 //! ```
+//!
+//! Exported roots are opened, and checked against dangerous locations, by
+//! [`crate::files::Files::load`].
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +31,19 @@ use serde::Deserialize;
 
 use fbagent_core::file::{self, FileError};
 use fbagent_core::identity::{IdentityError, Pin};
+use fbagent_core::limits::MAX_CONCURRENT_STREAMS;
+use fbagent_core::path::valid_root_name;
+
+/// Cap on exported roots.
+pub const MAX_ROOTS: usize = 64;
+/// Cap on deny globs.
+pub const MAX_DENY_GLOBS: usize = 256;
+/// Default concurrent file RPCs.
+pub const DEFAULT_MAX_STREAMS: u32 = 4;
+/// Default shared read bandwidth: 50 MiB/s.
+pub const DEFAULT_MAX_BANDWIDTH_BPS: u64 = 50 << 20;
+/// Default deadline of one file RPC, and of each chunk of a stream.
+pub const DEFAULT_RPC_TIMEOUT_SECS: u32 = 120;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -26,6 +55,12 @@ pub enum ConfigError {
     Address(String),
     #[error("hub.pin: {0}")]
     Pin(#[from] IdentityError),
+    #[error("roots: {0}")]
+    Roots(String),
+    #[error("limits: {0}")]
+    Limits(String),
+    #[error("deny.globs: {0}")]
+    Deny(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +68,90 @@ pub enum ConfigError {
 struct Raw {
     key: PathBuf,
     hub: RawHub,
+    #[serde(default)]
+    roots: Vec<Root>,
+    #[serde(default)]
+    limits: RawLimits,
+    #[serde(default)]
+    deny: RawDeny,
+}
+
+/// What a root allows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Read only (the default).
+    #[default]
+    Ro,
+    /// Read and write. Must be explicit; P2 serves reads only regardless.
+    Rw,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Ro => "ro",
+            Mode::Rw => "rw",
+        }
+    }
+}
+
+/// One exported tree.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Root {
+    /// Seen by the control plane as `/<name>`.
+    pub name: String,
+    /// The host directory. Must be absolute.
+    pub path: PathBuf,
+    #[serde(default)]
+    pub mode: Mode,
+    /// Allows a root such as /home or /var/log as a whole. Never allows a
+    /// root that contains the agent's own key or config.
+    #[serde(default)]
+    pub allow_dangerous_root: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    max_streams: Option<u32>,
+    max_bandwidth_bps: Option<u64>,
+    rpc_timeout_secs: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDeny {
+    #[serde(default)]
+    globs: Vec<String>,
+}
+
+/// Resource limits on file RPCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_streams: u32,
+    /// 0 means unlimited.
+    pub max_bandwidth_bps: u64,
+    pub rpc_timeout_secs: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_streams: DEFAULT_MAX_STREAMS,
+            max_bandwidth_bps: DEFAULT_MAX_BANDWIDTH_BPS,
+            rpc_timeout_secs: DEFAULT_RPC_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// The file-access part of the configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Policy {
+    pub roots: Vec<Root>,
+    pub limits: Limits,
+    pub deny_globs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +167,7 @@ pub struct Config {
     pub key: PathBuf,
     pub hub_address: String,
     pub hub_pin: Pin,
+    pub policy: Policy,
 }
 
 impl Config {
@@ -70,12 +190,67 @@ impl Config {
         if !ok {
             return Err(ConfigError::Address(raw.hub.address));
         }
+        let hub_pin = Pin::parse(&raw.hub.pin)?;
+        let policy = policy(raw.roots, &raw.limits, raw.deny.globs)?;
         Ok(Self {
             key: raw.key,
             hub_address: raw.hub.address,
-            hub_pin: Pin::parse(&raw.hub.pin)?,
+            hub_pin,
+            policy,
         })
     }
+}
+
+fn policy(roots: Vec<Root>, l: &RawLimits, deny_globs: Vec<String>) -> Result<Policy, ConfigError> {
+    if roots.len() > MAX_ROOTS {
+        return Err(ConfigError::Roots(format!("at most {MAX_ROOTS}")));
+    }
+    let mut names = std::collections::HashSet::new();
+    for r in &roots {
+        if !valid_root_name(&r.name) {
+            return Err(ConfigError::Roots(format!(
+                "name {:?} must be 1-64 of [A-Za-z0-9._-]",
+                r.name
+            )));
+        }
+        if !names.insert(r.name.as_str()) {
+            return Err(ConfigError::Roots(format!(
+                "name {:?} is used twice",
+                r.name
+            )));
+        }
+        if !r.path.is_absolute() {
+            return Err(ConfigError::Roots(format!(
+                "{}: path must be absolute",
+                r.name
+            )));
+        }
+    }
+    let d = Limits::default();
+    let limits = Limits {
+        max_streams: l.max_streams.unwrap_or(d.max_streams),
+        max_bandwidth_bps: l.max_bandwidth_bps.unwrap_or(d.max_bandwidth_bps),
+        rpc_timeout_secs: l.rpc_timeout_secs.unwrap_or(d.rpc_timeout_secs),
+    };
+    // One HTTP/2 stream stays reserved for the heartbeat.
+    let max = MAX_CONCURRENT_STREAMS - 1;
+    if !(1..=max).contains(&limits.max_streams) {
+        return Err(ConfigError::Limits(format!("max_streams must be 1-{max}")));
+    }
+    if !(1..=3600).contains(&limits.rpc_timeout_secs) {
+        return Err(ConfigError::Limits(
+            "rpc_timeout_secs must be 1-3600".into(),
+        ));
+    }
+    if deny_globs.len() > MAX_DENY_GLOBS {
+        return Err(ConfigError::Deny(format!("at most {MAX_DENY_GLOBS}")));
+    }
+    crate::files::compile_deny(&deny_globs).map_err(ConfigError::Deny)?;
+    Ok(Policy {
+        roots,
+        limits,
+        deny_globs,
+    })
 }
 
 #[cfg(test)]
@@ -94,6 +269,43 @@ mod tests {
         assert_eq!(c.hub_address, "10.8.0.1:8443");
         assert_eq!(c.hub_pin, pin);
         assert_eq!(c.key, PathBuf::from("/k"));
+        assert_eq!(c.policy, Policy::default(), "no roots: nothing exported");
+    }
+
+    /// The shipped example must stay valid (with a real pin filled in).
+    #[test]
+    fn example_config_parses() {
+        let pin = NodeKey::generate().unwrap().pin().to_string();
+        let text = include_str!("../../../deploy/agent.toml.example")
+            .replace("sha256:REPLACE_WITH_HUB_PIN", &pin);
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.policy.roots[0].name, "logs");
+        assert_eq!(c.policy.limits, Limits::default());
+        assert!(c.policy.deny_globs.iter().any(|g| g == "**/.ssh/**"));
+    }
+
+    #[test]
+    fn parses_policy() {
+        let pin = NodeKey::generate().unwrap().pin();
+        let text = doc(&pin.to_string(), "")
+            + "[[roots]]\nname = \"logs\"\npath = \"/var/log/app\"\n\
+               [[roots]]\nname = \"www\"\npath = \"/srv/www\"\nmode = \"rw\"\nallow_dangerous_root = true\n\
+               [limits]\nmax_streams = 2\nmax_bandwidth_bps = 0\n\
+               [deny]\nglobs = [\"**/.ssh/**\"]\n";
+        let p = Config::parse(&text).unwrap().policy;
+        assert_eq!(p.roots.len(), 2);
+        assert_eq!(p.roots[0].mode, Mode::Ro, "ro is the default");
+        assert_eq!(p.roots[1].mode.as_str(), "rw");
+        assert!(p.roots[1].allow_dangerous_root);
+        assert_eq!(
+            p.limits,
+            Limits {
+                max_streams: 2,
+                max_bandwidth_bps: 0,
+                rpc_timeout_secs: DEFAULT_RPC_TIMEOUT_SECS
+            }
+        );
+        assert_eq!(p.deny_globs, vec!["**/.ssh/**".to_string()]);
     }
 
     #[test]
@@ -109,6 +321,35 @@ mod tests {
             ("empty host", good.replace("10.8.0.1", "")),
             ("bad pin", doc("sha256:nope", "")),
             ("empty", String::new()),
+            (
+                "root typo",
+                doc(&pin, "") + "[[roots]]\nname = \"a\"\npath = \"/a\"\nmod = \"ro\"\n",
+            ),
+            (
+                "bad mode",
+                doc(&pin, "") + "[[roots]]\nname = \"a\"\npath = \"/a\"\nmode = \"rwx\"\n",
+            ),
+            (
+                "bad root name",
+                doc(&pin, "") + "[[roots]]\nname = \"a/b\"\npath = \"/a\"\n",
+            ),
+            (
+                "relative root",
+                doc(&pin, "") + "[[roots]]\nname = \"a\"\npath = \"a\"\n",
+            ),
+            (
+                "duplicate root",
+                doc(&pin, "") + &"[[roots]]\nname = \"a\"\npath = \"/a\"\n".repeat(2),
+            ),
+            ("streams 0", doc(&pin, "") + "[limits]\nmax_streams = 0\n"),
+            ("streams 8", doc(&pin, "") + "[limits]\nmax_streams = 8\n"),
+            (
+                "timeout 0",
+                doc(&pin, "") + "[limits]\nrpc_timeout_secs = 0\n",
+            ),
+            ("limits typo", doc(&pin, "") + "[limits]\nmax_stream = 2\n"),
+            ("bad glob", doc(&pin, "") + "[deny]\nglobs = [\"a[\"]\n"),
+            ("deny typo", doc(&pin, "") + "[deny]\nglob = []\n"),
         ] {
             assert!(Config::parse(&text).is_err(), "{name} accepted");
         }

@@ -1,6 +1,8 @@
 //! The Agent gRPC service. P0: `Hello` and `Heartbeat`. P1: `Enroll` and
-//! `EnrollResult` (only on an enrollment connection) and `Revoke`. File
-//! operations arrive in P2 (read-only) and P3 (write, no delete in v1).
+//! `EnrollResult` (only on an enrollment connection) and `Revoke`. P2: the
+//! read-only file RPCs `Stat`, `Lstat`, `RealPath`, `ReadDir` and `Open`,
+//! served from [`Files`] on session connections only. Writes are P3 (no
+//! delete in v1).
 //!
 //! Every RPC here is called by the hub; the agent only answers. Outcomes
 //! the connection loop must act on (revoked, enrollment result) leave the
@@ -9,7 +11,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest;
 use fbagent_core::enroll::EnrollToken;
+use fbagent_core::limits::MAX_CHUNK_BYTES;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -21,9 +25,12 @@ pub mod pb {
 
 use pb::agent_server::Agent;
 use pb::{
-    EnrollRequest, EnrollResponse, EnrollResultRequest, EnrollResultResponse, HeartbeatEvent,
-    HeartbeatRequest, HelloRequest, HelloResponse, RevokeRequest, RevokeResponse,
+    DirChunk, EnrollRequest, EnrollResponse, EnrollResultRequest, EnrollResultResponse, FileInfo,
+    HeartbeatEvent, HeartbeatRequest, HelloRequest, HelloResponse, OpenChunk, OpenRequest,
+    OpenTrailer, PathRequest, RealPathResponse, RevokeRequest, RevokeResponse, open_chunk,
 };
+
+use crate::files::{self, Files, FsError};
 
 pub use fbagent_core::limits::PROTOCOL_VERSION;
 /// Heartbeat interval bounds; the CP's request is clamped into them.
@@ -70,6 +77,7 @@ pub struct AgentService {
     version: String,
     mode: Mode,
     events: Option<mpsc::Sender<Event>>,
+    files: Arc<Files>,
 }
 
 impl AgentService {
@@ -80,7 +88,15 @@ impl AgentService {
             version,
             mode: Mode::Session,
             events: None,
+            files: Arc::new(Files::empty()),
         }
+    }
+
+    /// Serves file RPCs from `files` (sessions only).
+    #[must_use]
+    pub fn with_files(mut self, files: Arc<Files>) -> Self {
+        self.files = files;
+        self
     }
 
     /// Serves an enrollment connection presenting `token`.
@@ -107,6 +123,141 @@ impl AgentService {
     fn not_enrolling() -> Status {
         Status::failed_precondition("this connection is not enrolling")
     }
+
+    /// Admits one file RPC: never on an enrollment connection, and only
+    /// while a slot is free.
+    fn admit<T>(&self, op: &'static str, req: &Request<T>) -> Result<Admitted, Status> {
+        let audit = Audit::new(op, req);
+        if matches!(self.mode, Mode::Enroll(_)) {
+            audit.done("", "refused: enrolling", 0);
+            return Err(Status::failed_precondition(
+                "file operations are not served while enrolling",
+            ));
+        }
+        let Some(permit) = self.files.permit() else {
+            audit.done("", "refused: busy", 0);
+            return Err(Status::resource_exhausted(
+                "the agent is serving its maximum of file operations",
+            ));
+        };
+        Ok(Admitted {
+            audit,
+            permit,
+            files: self.files.clone(),
+        })
+    }
+
+    /// Runs a unary file op on the blocking pool within the RPC deadline.
+    async fn unary<T: Send + 'static>(
+        &self,
+        op: &'static str,
+        req: Request<PathRequest>,
+        f: impl FnOnce(&Files, &str) -> Result<T, FsError> + Send + 'static,
+    ) -> Result<Response<T>, Status> {
+        let a = self.admit(op, &req)?;
+        let p = req.into_inner().path;
+        let timeout = a.files.timeout();
+        let (files, path) = (a.files.clone(), p.clone());
+        let permit = a.permit;
+        let job = tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            f(&files, &path)
+        });
+        let res = match tokio::time::timeout(timeout, job).await {
+            Err(_) => Err(Status::deadline_exceeded(
+                "file operation timed out on the agent",
+            )),
+            Ok(Err(_)) => Err(Status::internal("file operation failed on the agent")),
+            Ok(Ok(r)) => r.map_err(status_of),
+        };
+        a.audit.done(&p, outcome(&res), 0);
+        res.map(Response::new)
+    }
+}
+
+/// An admitted file RPC: its audit record, slot and files.
+struct Admitted {
+    audit: Audit,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    files: Arc<Files>,
+}
+
+/// Who asked (from the hub's `x-fb-user` / `x-fb-req` metadata, for the
+/// audit log only: the hub is the authenticated caller).
+struct Audit {
+    op: &'static str,
+    user: String,
+    req: String,
+}
+
+/// Metadata values are untrusted text in a log line: keep printable ASCII,
+/// at most 64 characters.
+fn meta<T>(req: &Request<T>, key: &str) -> String {
+    let v: String = req
+        .metadata()
+        .get(key)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(64)
+        .collect();
+    if v.is_empty() { "-".into() } else { v }
+}
+
+impl Audit {
+    fn new<T>(op: &'static str, req: &Request<T>) -> Self {
+        Self {
+            op,
+            user: meta(req, "x-fb-user"),
+            req: meta(req, "x-fb-req"),
+        }
+    }
+
+    /// `bytes` is bytes sent for `open`, entries listed for `readdir`
+    /// (logged as `n`).
+    fn done(&self, path: &str, result: &str, bytes: u64) {
+        tracing::info!(
+            target: "agent-op", op = self.op, path, user = %self.user, req = %self.req,
+            result, n = bytes, "file operation"
+        );
+    }
+}
+
+fn outcome<T>(r: &Result<T, Status>) -> &'static str {
+    match r {
+        Ok(_) => "ok",
+        Err(s) => code_name(s.code()),
+    }
+}
+
+fn code_name(c: tonic::Code) -> &'static str {
+    match c {
+        tonic::Code::Ok => "ok",
+        tonic::Code::NotFound => "not_found",
+        tonic::Code::PermissionDenied => "denied",
+        tonic::Code::InvalidArgument => "invalid",
+        tonic::Code::FailedPrecondition => "precondition",
+        tonic::Code::ResourceExhausted => "busy",
+        tonic::Code::DeadlineExceeded => "timeout",
+        tonic::Code::Cancelled => "cancelled",
+        _ => "error",
+    }
+}
+
+/// Maps a refused file op to the code the hub passes on.
+pub fn status_of(e: FsError) -> Status {
+    let msg = e.to_string();
+    match e {
+        FsError::Path(_) => Status::invalid_argument(msg),
+        FsError::NotFound => Status::not_found(msg),
+        FsError::Denied(_) => Status::permission_denied(msg),
+        FsError::NotDir | FsError::NotFile => Status::failed_precondition(msg),
+        FsError::Io(err) => {
+            tracing::warn!(error = %err, "file operation i/o error");
+            Status::internal(msg)
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -128,6 +279,7 @@ impl Agent for AgentService {
             arch: std::env::consts::ARCH.to_string(),
             hostname: gethostname::gethostname().to_string_lossy().into_owned(),
             time_unix_ms: now_ms(),
+            policy: Some(self.files.policy()),
         }))
     }
 
@@ -214,6 +366,138 @@ impl Agent for AgentService {
         tracing::warn!(rpc = "Revoke", "revoked by the control plane");
         self.emit(Event::Revoked);
         Ok(Response::new(RevokeResponse {}))
+    }
+
+    async fn stat(&self, req: Request<PathRequest>) -> Result<Response<FileInfo>, Status> {
+        self.unary("stat", req, |f, p| f.stat(p)).await
+    }
+
+    async fn lstat(&self, req: Request<PathRequest>) -> Result<Response<FileInfo>, Status> {
+        self.unary("lstat", req, |f, p| f.lstat(p)).await
+    }
+
+    async fn real_path(
+        &self,
+        req: Request<PathRequest>,
+    ) -> Result<Response<RealPathResponse>, Status> {
+        self.unary("realpath", req, |f, p| {
+            f.real_path(p).map(|path| RealPathResponse { path })
+        })
+        .await
+    }
+
+    type ReadDirStream = ReceiverStream<Result<DirChunk, Status>>;
+
+    /// Lists on the blocking pool; each batch must be taken by the hub
+    /// within the RPC deadline, or the listing stops.
+    async fn read_dir(
+        &self,
+        req: Request<PathRequest>,
+    ) -> Result<Response<Self::ReadDirStream>, Status> {
+        let a = self.admit("readdir", &req)?;
+        let p = req.into_inner().path;
+        let (tx, rx) = mpsc::channel(2);
+        let rt = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let Admitted {
+                audit,
+                permit,
+                files,
+            } = a;
+            let _slot = permit;
+            let t = files.timeout();
+            let send = |m| {
+                rt.block_on(tokio::time::timeout(t, tx.send(m)))
+                    .is_ok_and(|r| r.is_ok())
+            };
+            let mut n = 0u64;
+            let res = files.read_dir(&p, |chunk| {
+                n += chunk.entries.len() as u64;
+                send(Ok(chunk))
+            });
+            let result = match res {
+                Ok(()) => "ok",
+                Err(e) => {
+                    let st = status_of(e);
+                    let name = code_name(st.code());
+                    send(Err(st));
+                    name
+                }
+            };
+            audit.done(&p, result, n);
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    type OpenStream = ReceiverStream<Result<OpenChunk, Status>>;
+
+    /// Streams the file from the blocking pool: info, paced chunks of at
+    /// most [`MAX_CHUNK_BYTES`], and a trailer with the SHA-256 of exactly
+    /// the bytes sent.
+    async fn open(&self, req: Request<OpenRequest>) -> Result<Response<Self::OpenStream>, Status> {
+        let a = self.admit("open", &req)?;
+        let r = req.into_inner();
+        let (tx, rx) = mpsc::channel(2);
+        let rt = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let Admitted {
+                audit,
+                permit,
+                files,
+            } = a;
+            let _slot = permit;
+            let t = files.timeout();
+            let send = |part| {
+                let m = Ok(OpenChunk { part: Some(part) });
+                rt.block_on(tokio::time::timeout(t, tx.send(m)))
+                    .is_ok_and(|r| r.is_ok())
+            };
+            let mut opened = match files.open(&r.path, r.offset, r.limit) {
+                Ok(o) => o,
+                Err(e) => {
+                    let st = status_of(e);
+                    audit.done(&r.path, code_name(st.code()), 0);
+                    let _ = rt.block_on(tokio::time::timeout(t, tx.send(Err(st))));
+                    return;
+                }
+            };
+            if !send(open_chunk::Part::Info(opened.info.clone())) {
+                audit.done(&r.path, "cancelled", 0);
+                return;
+            }
+            let mut hash = digest::Context::new(&digest::SHA256);
+            let mut buf = vec![0u8; MAX_CHUNK_BYTES];
+            let (mut left, mut sent) = (opened.len, 0u64);
+            while left > 0 {
+                let want = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+                let n = match files::read_some(&mut opened.file, &mut buf[..want]) {
+                    Ok(0) => break, // the file shrank; the trailer says how much was sent
+                    Ok(n) => n,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "read failed");
+                        audit.done(&r.path, "error", sent);
+                        let st = Status::internal("i/o error on the agent");
+                        let _ = rt.block_on(tokio::time::timeout(t, tx.send(Err(st))));
+                        return;
+                    }
+                };
+                hash.update(&buf[..n]);
+                std::thread::sleep(files.pacer().delay(n));
+                if !send(open_chunk::Part::Data(buf[..n].to_vec())) {
+                    audit.done(&r.path, "cancelled", sent);
+                    return;
+                }
+                left -= n as u64;
+                sent += n as u64;
+            }
+            let trailer = OpenTrailer {
+                bytes: sent,
+                sha256: hash.finish().as_ref().to_vec(),
+            };
+            let ok = send(open_chunk::Part::Trailer(trailer));
+            audit.done(&r.path, if ok { "ok" } else { "cancelled" }, sent);
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 }
 
