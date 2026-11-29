@@ -9,7 +9,7 @@
   "repository": {
    "url": "git@github-aiitworks:wutichai-aiitworks/filebrowser-agent.git",
    "link_mode": "local-only",
-   "revision": "02f32038b9fcedbd53c32cb463245cc7b3eeae35"
+   "revision": "2ebfb81bb028409ce35ccda7479e4f0492b79065"
   }
  },
  "layout": {
@@ -27,14 +27,14 @@
    "id": "filebrowser",
    "type": "frontend",
    "label": "filebrowser (Go)",
-   "sublabel": "UI · Agents · Browse · agents/ Go client",
+   "sublabel": "UI · Agents · Browse (read/write) · agents/ Go client",
    "tag": "CP host",
-   "explanation": "filebrowser does not link Rust. Its agents package (in the filebrowser fork) is a gRPC client generated from a byte-identical copy of proto/hub/v1/hub.proto; http/agents.go serves admin-only /api/agents/* with currentPassword re-auth for issue, approve and revoke, and the Settings → Agents page drives it. A pending agent's fingerprint is withheld: the admin pastes the one printed on the target. P2: Settings → Agents → Browse lists an agent's exported roots and downloads files (read-only) through /api/agents/{id}/fs; the client re-validates every name and re-checks each download's byte count and SHA-256, and aborts a download that fails mid-stream.",
+   "explanation": "filebrowser does not link Rust. Its agents package (in the filebrowser fork) is a gRPC client generated from a byte-identical copy of proto/hub/v1/hub.proto; http/agents.go serves admin-only /api/agents/* with currentPassword re-auth for issue, approve and revoke, and the Settings → Agents page drives it. A pending agent's fingerprint is withheld: the admin pastes the one printed on the target. P2: Settings → Agents → Browse lists an agent's exported roots and downloads files (read-only) through /api/agents/{id}/fs; the client re-validates every name and re-checks each download's byte count and SHA-256, and aborts a download that fails mid-stream. P3: on rw roots the Browse page uploads (streamed, hashed, replace only after confirming), creates folders, renames and changes permissions where allowed; there is no delete.",
    "sources": [
     {
      "path": "proto/hub/v1/hub.proto",
      "line": 1,
-     "end_line": 63,
+     "end_line": 79,
      "label": "fbhub.v1.Hub service"
     }
    ]
@@ -70,14 +70,14 @@
    "sources": [
     {
      "path": "crates/hub/src/control.rs",
-     "line": 75,
-     "end_line": 102,
+     "line": 76,
+     "end_line": 103,
      "label": "bind: dir + socket checks"
     },
     {
      "path": "crates/hub/src/control.rs",
-     "line": 106,
-     "end_line": 154,
+     "line": 107,
+     "end_line": 155,
      "label": "serve: peer_cred uid check"
     }
    ]
@@ -104,8 +104,8 @@
     },
     {
      "path": "crates/hub/src/files.rs",
-     "line": 460,
-     "end_line": 557,
+     "line": 467,
+     "end_line": 564,
      "label": "Open forwarding + checks"
     }
    ]
@@ -196,8 +196,8 @@
     },
     {
      "path": "crates/agent/src/service.rs",
-     "line": 437,
-     "end_line": 501,
+     "line": 512,
+     "end_line": 576,
      "label": "Open: chunks + SHA-256 trailer"
     }
    ]
@@ -218,14 +218,14 @@
     },
     {
      "path": "crates/agent/src/config.rs",
-     "line": 173,
-     "end_line": 202,
+     "line": 187,
+     "end_line": 216,
      "label": "config load/parse"
     },
     {
      "path": "crates/agent/src/config.rs",
-     "line": 204,
-     "end_line": 254,
+     "line": 219,
+     "end_line": 286,
      "label": "policy: roots, limits, deny"
     }
    ]
@@ -234,20 +234,20 @@
    "id": "roots",
    "type": "security",
    "label": "Exported roots",
-   "sublabel": "[[roots]] · cap-std capability each · read-only",
+   "sublabel": "[[roots]] · cap-std each · ro or rw · no delete",
    "tag": "target server",
-   "explanation": "Each root is a cap-std directory capability opened at start (openat2 RESOLVE_BENEATH on Linux). Paths resolve one lstat/readlink at a time without opening anything; deny globs apply to the requested and the resolved path; Open refuses non-regular files and the agent's own key/config by device and inode. Roots that are system directories need allow_dangerous_root; a root containing the key or config is always refused.",
+   "explanation": "Each root is a cap-std directory capability opened at start (openat2 RESOLVE_BENEATH on Linux). Paths resolve one lstat/readlink at a time without opening anything; deny globs apply to the requested and the resolved path; Open refuses non-regular files and the agent's own key/config by device and inode. Roots that are system directories need allow_dangerous_root; a root containing the key or config is always refused. P3: roots marked mode = \"rw\" accept atomic uploads (temp file, verified SHA-256 trailer, fsync, RENAME_NOREPLACE), mkdir, rename and opt-in chmod, each through a parent directory opened beneath the root. There is no delete. A writable root must also be in the systemd unit's ReadWritePaths.",
    "sources": [
     {
      "path": "crates/agent/src/files.rs",
-     "line": 227,
-     "end_line": 268,
+     "line": 241,
+     "end_line": 284,
      "label": "load roots: dangerous/self checks"
     },
     {
      "path": "crates/agent/src/files.rs",
-     "line": 513,
-     "end_line": 545,
+     "line": 535,
+     "end_line": 567,
      "label": "resolve beneath the root"
     }
    ]
@@ -341,7 +341,7 @@
   {
    "from": "fbhub",
    "to": "agent",
-   "label": "reverse gRPC: Hello · Heartbeat · Revoke · Stat/ReadDir/Open",
+   "label": "reverse gRPC: Hello · Heartbeat · Revoke · file reads · Put/Rename",
    "variant": "emphasis"
   },
   {
@@ -352,7 +352,7 @@
   {
    "from": "agent",
    "to": "roots",
-   "label": "jailed reads"
+   "label": "jailed reads; writes on rw"
   }
  ],
  "cards": [
@@ -379,8 +379,8 @@
    "dot": "amber",
    "title": "Not yet built",
    "items": [
-    "P3 writes (atomic Put, mkdir, rename); no delete in v1",
-    "P4 Landlock, systemd gate, key rotation, signed packages",
+    "P4 Landlock, systemd security gate, key rotation, signed packages",
+    "P5 delete (behind passkey step-up), macOS package",
     "A9 open: reduced-isolation macOS tier (goldmine)"
    ]
   }
