@@ -1,7 +1,7 @@
 # Deployment diagram (Archify)
 
 Code-backed deployment view of fbhub + filebrowser-agent with the filebrowser
-control plane, pinned to revision e1f9afc (19 source references verified); filebrowser side (agents client + Settings > Agents) shown as built.
+control plane, pinned to revision 02f3203 (22 source references, checked by archify finalize --repo-root); P2 file access (exported roots, file forwarding, Browse) shown as built.
 
 Canonical copy, plus the API/core activity-flow document, lives in the
 filebrowser fork: `docs/architect/filebrowser-agent-deployment.html` and
