@@ -1,0 +1,430 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "filebrowser-agent Deployment with the filebrowser Control Plane",
+    "output": "docs/architect/filebrowser-agent-deployment.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "repository": {
+      "url": "git@github-aiitworks:wutichai-aiitworks/filebrowser-agent.git",
+      "link_mode": "local-only",
+      "revision": "e7ade2ba981852b6ca7f076407762c612e382db6"
+    }
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "admin",
+      "type": "external",
+      "label": "Admin",
+      "sublabel": "browser + passkey + root shell on target",
+      "explanation": "The same human issues the one-time token on the control plane and runs `filebrowser-agent enroll` on the target as root, carrying the token out of band. Approval later requires the fingerprint the target printed. P5: deletes on agents need the admin's passkey (WebAuthn); root lists approver keys in agent.toml."
+    },
+    {
+      "id": "filebrowser",
+      "type": "frontend",
+      "label": "filebrowser (Go)",
+      "sublabel": "UI · Agents · Browse · passkey delete · hub key rotation",
+      "tag": "CP host",
+      "explanation": "filebrowser does not link Rust. Its agents package (in the filebrowser fork) is a gRPC client generated from a byte-identical copy of proto/hub/v1/hub.proto; http/agents.go serves admin-only /api/agents/* with currentPassword re-auth for issue, approve and revoke, and the Settings → Agents page drives it. A pending agent's fingerprint is withheld: the admin pastes the one printed on the target. P2: Settings → Agents → Browse lists an agent's exported roots and downloads files (read-only) through /api/agents/{id}/fs; the client re-validates every name and re-checks each download's byte count and SHA-256, and aborts a download that fails mid-stream. P3: on rw roots the Browse page uploads (streamed, hashed, replace only after confirming), creates folders, renames and changes permissions where allowed; there is no delete. P5: registers approver passkeys and prints the [[approvers]] snippet; deletes run navigator.credentials.get on the agent's challenge and forward the assertion unchanged; Rotate hub key begins and finishes fbhub's key rotation (re-auth).",
+      "sources": [
+        {
+          "path": "proto/hub/v1/hub.proto",
+          "line": 12,
+          "end_line": 99,
+          "label": "fbhub.v1.Hub service"
+        }
+      ]
+    },
+    {
+      "id": "cli",
+      "type": "frontend",
+      "label": "fbhub CLI",
+      "sublabel": "token · approve · revoke · rotate · rotate-hub",
+      "tag": "CP host",
+      "sources": [
+        {
+          "path": "crates/hub/src/main.rs",
+          "line": 124,
+          "end_line": 207,
+          "label": "dispatch"
+        },
+        {
+          "path": "crates/hub/src/main.rs",
+          "line": 245,
+          "end_line": 328,
+          "label": "control API client + rotate-hub"
+        }
+      ]
+    },
+    {
+      "id": "socket",
+      "type": "security",
+      "label": "control.sock",
+      "sublabel": "/run/fbhub · peer uid ∈ allow_uids",
+      "tag": "CP host",
+      "explanation": "Unix socket only, never on a network. Every connection's kernel peer uid must be in control.allow_uids before any HTTP/2 byte; the directory must be closed to other users and not group-writable; socket mode 0660.",
+      "sources": [
+        {
+          "path": "crates/hub/src/control.rs",
+          "line": 78,
+          "end_line": 107,
+          "label": "bind: dir + socket checks"
+        },
+        {
+          "path": "crates/hub/src/control.rs",
+          "line": 110,
+          "end_line": 159,
+          "label": "serve: peer_cred uid check"
+        }
+      ]
+    },
+    {
+      "id": "fbhub",
+      "type": "backend",
+      "label": "fbhub (Rust)",
+      "sublabel": "agent listener · sessions · enrollment · forwarder · key rotation",
+      "tag": "CP host · user fbhub",
+      "explanation": "Accepts agent connections on the WireGuard address only. Order: source prefix before TLS, handshake cap, TLS 1.3 mTLS with pin + possession, ALPN decides session vs enrollment, Hello must match the key. It is the HTTP/2 client on the connection the agent dialled. P2: file RPCs on the control API are forwarded to exactly one agent session; every answer is re-validated (names, kinds, RealPath root, listing cap, chunk sizes, announced length, recomputed SHA-256 trailer) and refused with DATA_LOSS on mismatch. Each op logs an agent-op audit line. P4: per-IP handshake limit before TLS; crash-safe agent key rotation (old keys retired); hardened unit scored 1.2. P5: forwards BeginDelete/Delete only where the reported policy allows delete and re-validates the challenge; rotates its own key: the next key is announced (TrustHubKey) to every agent, the finish is refused until active agents recorded it (unless forced), then hub.key is replaced, the TLS identity swapped and the old key retired; a restart resumes, completes or abandons a rotation.",
+      "sources": [
+        {
+          "path": "crates/hub/src/hub.rs",
+          "line": 283,
+          "end_line": 330,
+          "label": "serve: allow + handshake cap"
+        },
+        {
+          "path": "crates/hub/src/hub.rs",
+          "line": 340,
+          "end_line": 428,
+          "label": "open: TLS, ALPN, Hello"
+        },
+        {
+          "path": "crates/hub/src/hub.rs",
+          "line": 683,
+          "end_line": 792,
+          "label": "hub key rotation: announce, begin, finish"
+        }
+      ]
+    },
+    {
+      "id": "state",
+      "type": "database",
+      "label": "state.json",
+      "sublabel": "registry · pins + token hashes · hub rotation, 0600",
+      "tag": "/var/lib/fbhub",
+      "explanation": "Pending / active / revoked agents and outstanding tokens. Only SHA-256 of each secret is stored. Rewritten atomically (temp file, fsync, rename, fsync dir); refused on load if group/other can read it or an ID does not match its pin.",
+      "sources": [
+        {
+          "path": "crates/hub/src/registry.rs",
+          "line": 265,
+          "end_line": 297,
+          "label": "open + permission checks"
+        },
+        {
+          "path": "crates/hub/src/registry.rs",
+          "line": 466,
+          "end_line": 538,
+          "label": "redeem: burn first"
+        },
+        {
+          "path": "crates/hub/src/registry.rs",
+          "line": 649,
+          "end_line": 724,
+          "label": "hub key rotation state"
+        }
+      ]
+    },
+    {
+      "id": "hubkey",
+      "type": "database",
+      "label": "hub.key (+ .next)",
+      "sublabel": "ed25519 PKCS#8, 0600 — agents pin it; rotated in place",
+      "tag": "/var/lib/fbhub",
+      "sources": [
+        {
+          "path": "crates/core/src/identity.rs",
+          "line": 142,
+          "end_line": 180,
+          "label": "write_file / load_file"
+        },
+        {
+          "path": "crates/hub/src/main.rs",
+          "line": 479,
+          "end_line": 519,
+          "label": "run: load key + registry"
+        },
+        {
+          "path": "crates/hub/src/hub.rs",
+          "line": 98,
+          "end_line": 118,
+          "label": "restart: resume / complete / abandon"
+        }
+      ]
+    },
+    {
+      "id": "wg",
+      "type": "cloud",
+      "label": "WireGuard wg0",
+      "sublabel": "listen 10.8.0.1:8443 · allow 10.8.0.0/24",
+      "explanation": "The only network path. fbhub refuses listen on 0.0.0.0/:: and an allow prefix of /0 at config load; connections from outside allow are dropped before any TLS byte.",
+      "sources": [
+        {
+          "path": "crates/hub/src/config.rs",
+          "line": 104,
+          "end_line": 151,
+          "label": "listen/allow validation"
+        }
+      ]
+    },
+    {
+      "id": "agent",
+      "type": "backend",
+      "label": "filebrowser-agent (Rust)",
+      "sublabel": "dials out · Landlock-sandboxed",
+      "tag": "target server × N · user fbagent",
+      "explanation": "Never listens. Dials fbhub, pins its key, then serves fbagent.v1.Agent as the HTTP/2 server on that connection, so it cannot start a request to the hub. On Revoke it deletes its key and exits 3; systemd does not restart it. P2: serves Stat, Lstat, RealPath, ReadDir and Open on session connections only, within max_streams, deadlines and a shared bandwidth cap. P4: before its runtime starts it confines itself with Landlock (roots through the jail's handles, key dir, config read-only, TCP to the hub's port only) and runs under a hardened unit scored 1.1 by systemd-analyze. Its key can be rotated without re-enrolling. P5: verifies passkey approvals itself (single-use nonce bound to the path; approver keys, origin, RP ID, UP+UV and signature) before any delete; records announced hub keys in agent.key.hubpins and never trusts a retired one again; answers read-only status on ctl.sock.",
+      "sources": [
+        {
+          "path": "crates/agent/src/agent.rs",
+          "line": 324,
+          "end_line": 414,
+          "label": "connection: TLS + serve"
+        },
+        {
+          "path": "crates/agent/src/approve.rs",
+          "line": 260,
+          "end_line": 375,
+          "label": "passkey approval: begin + verify"
+        },
+        {
+          "path": "crates/agent/src/service.rs",
+          "line": 811,
+          "end_line": 829,
+          "label": "TrustHubKey"
+        }
+      ]
+    },
+    {
+      "id": "agentcfg",
+      "type": "database",
+      "label": "agent.toml + agent.key",
+      "sublabel": "root:root 0644 · fbagent 0600 (+ .hubpins)",
+      "tag": "target server",
+      "explanation": "Written by `filebrowser-agent enroll` only after the hub accepts the token (with no roots exported). Root edits [[roots]], [limits] and [deny]; the agent user can read the config but not change it, and nothing in the protocol can change it. P5: [[approvers]] lists the passkeys that may approve deletes; agent.key.hubpins (agent-owned, 0600) records announced and retired hub keys, so the root-owned config never changes.",
+      "sources": [
+        {
+          "path": "crates/agent/src/main.rs",
+          "line": 219,
+          "end_line": 284,
+          "label": "enroll: key + config"
+        },
+        {
+          "path": "crates/agent/src/config.rs",
+          "line": 254,
+          "end_line": 300,
+          "label": "config load/parse"
+        },
+        {
+          "path": "crates/agent/src/hubpins.rs",
+          "line": 76,
+          "end_line": 109,
+          "label": "hub keys: effective + trust"
+        }
+      ]
+    },
+    {
+      "id": "roots",
+      "type": "security",
+      "label": "Exported roots",
+      "sublabel": "[[roots]] · cap-std each · ro or rw · delete only with a passkey",
+      "tag": "target server",
+      "explanation": "Each root is a cap-std directory capability opened at start (openat2 RESOLVE_BENEATH on Linux). Paths resolve one lstat/readlink at a time without opening anything; deny globs apply to the requested and the resolved path; Open refuses non-regular files and the agent's own key/config by device and inode. Roots that are system directories need allow_dangerous_root; a root containing the key or config is always refused. P3: roots marked mode = \"rw\" accept atomic uploads (temp file, verified SHA-256 trailer, fsync, RENAME_NOREPLACE), mkdir, rename and opt-in chmod, each through a parent directory opened beneath the root. There is no delete. A writable root must also be in the systemd unit's ReadWritePaths. P5: roots with delete = \"passkey\" (rw only) allow delete, each approved by a passkey; a recursive delete is refused whole if anything inside is denied or protected.",
+      "sources": [
+        {
+          "path": "crates/agent/src/files.rs",
+          "line": 247,
+          "end_line": 294,
+          "label": "load roots: dangerous/self checks"
+        },
+        {
+          "path": "crates/agent/src/files.rs",
+          "line": 561,
+          "end_line": 599,
+          "label": "resolve beneath the root"
+        },
+        {
+          "path": "crates/agent/src/write.rs",
+          "line": 291,
+          "end_line": 358,
+          "label": "delete: target + walk"
+        }
+      ]
+    },
+    {
+      "id": "ctl",
+      "type": "security",
+      "label": "ctl.sock",
+      "sublabel": "/run/filebrowser-agent · read-only status",
+      "tag": "target server",
+      "explanation": "P5: the agent's local admin socket. One JSON status line (connected since, last error, isolation, roots, trusted hub keys) to root and the agent's own user only (peer credentials, 0600); nothing can be changed through it. Bound before the Landlock sandbox, so the confined agent needs no socket-creation right. `filebrowser-agent status` shows it.",
+      "sources": [
+        {
+          "path": "crates/agent/src/ctl.rs",
+          "line": 79,
+          "end_line": 144,
+          "label": "bind + serve: peer uid"
+        },
+        {
+          "path": "crates/agent/src/main.rs",
+          "line": 286,
+          "end_line": 363,
+          "label": "run: bind before sandbox"
+        }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Control-plane host (systemd)",
+      "wraps": [
+        "filebrowser",
+        "cli",
+        "socket",
+        "fbhub",
+        "state",
+        "hubkey"
+      ],
+      "pad": 20
+    },
+    {
+      "kind": "security-group",
+      "label": "fbhub StateDirectory 0700",
+      "wraps": [
+        "state",
+        "hubkey"
+      ],
+      "pad": 12
+    },
+    {
+      "kind": "region",
+      "label": "Target server (one per agent)",
+      "wraps": [
+        "agent",
+        "agentcfg",
+        "roots",
+        "ctl"
+      ],
+      "pad": 20
+    }
+  ],
+  "connections": [
+    {
+      "from": "admin",
+      "to": "filebrowser",
+      "label": "HTTPS UI",
+      "variant": "emphasis"
+    },
+    {
+      "from": "admin",
+      "to": "agent",
+      "label": "enroll 'fbe1…' (out of band)",
+      "variant": "dashed"
+    },
+    {
+      "from": "filebrowser",
+      "to": "socket",
+      "label": "gRPC/h2: admin + file RPCs"
+    },
+    {
+      "from": "cli",
+      "to": "socket",
+      "label": "gRPC/h2"
+    },
+    {
+      "from": "socket",
+      "to": "fbhub",
+      "label": "uid-checked API",
+      "variant": "security"
+    },
+    {
+      "from": "fbhub",
+      "to": "state",
+      "label": "atomic write"
+    },
+    {
+      "from": "fbhub",
+      "to": "hubkey",
+      "label": "load key"
+    },
+    {
+      "from": "agent",
+      "to": "wg",
+      "label": "dials TCP (outbound)",
+      "variant": "emphasis"
+    },
+    {
+      "from": "wg",
+      "to": "fbhub",
+      "label": "mTLS 1.3, pinned both ways",
+      "variant": "security"
+    },
+    {
+      "from": "fbhub",
+      "to": "agent",
+      "label": "reverse gRPC: Hello · Heartbeat · Revoke · files · Delete · TrustHubKey",
+      "variant": "emphasis"
+    },
+    {
+      "from": "agent",
+      "to": "agentcfg",
+      "label": "read; delete key on Revoke"
+    },
+    {
+      "from": "agent",
+      "to": "roots",
+      "label": "jailed reads; writes on rw; passkey deletes"
+    },
+    {
+      "from": "agent",
+      "to": "ctl",
+      "label": "read-only status"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "Trust crossings",
+      "items": [
+        "WireGuard (Noise IK) under pinned TLS 1.3: two independent mutual authentications",
+        "Agent pins hub.key from the enrollment string before sending anything",
+        "Unknown keys pass TLS only while a token is outstanding, and only to enroll",
+        "Every agent answer is re-validated by fbhub and again by filebrowser; downloads carry a SHA-256 trailer",
+        "Kernel layers on each agent: Landlock + systemd sandbox around the cap-std jail; releases verified by SSH signature before install",
+        "Deletes need a passkey approval the agent verifies itself: filebrowser and fbhub can request, never approve"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Who can call whom",
+      "items": [
+        "fbhub is the HTTP/2 client: only it opens streams",
+        "The agent binary has no gRPC client code; it never calls the hub",
+        "filebrowser reaches agents only through fbhub's uid-checked socket, as an admin who re-entered their password"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "P5 as built",
+      "items": [
+        "fbhub key rotation: next key announced over pinned sessions; finish retires the old key on every agent",
+        "Releases: CycloneDX SBOM per binary inside the signed tarball; macOS launchd package (reduced isolation)",
+        "Residual: overwrite and rename on rw roots are not passkey-gated; keep roots ro unless writes are needed"
+      ]
+    }
+  ]
+}
