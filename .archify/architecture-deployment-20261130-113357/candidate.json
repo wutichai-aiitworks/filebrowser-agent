@@ -9,7 +9,7 @@
     "repository": {
       "url": "git@github-aiitworks:wutichai-aiitworks/filebrowser-agent.git",
       "link_mode": "local-only",
-      "revision": "e7ade2ba981852b6ca7f076407762c612e382db6"
+      "revision": "c4a6456806c566336be7fb58a1b5755c6192d166"
     }
   },
   "layout": {
@@ -27,14 +27,14 @@
       "id": "filebrowser",
       "type": "frontend",
       "label": "filebrowser (Go)",
-      "sublabel": "UI · Agents · Browse · passkey delete · hub key rotation",
+      "sublabel": "UI · Agents · Browse · passkey approvals · hub key rotation",
       "tag": "CP host",
       "explanation": "filebrowser does not link Rust. Its agents package (in the filebrowser fork) is a gRPC client generated from a byte-identical copy of proto/hub/v1/hub.proto; http/agents.go serves admin-only /api/agents/* with currentPassword re-auth for issue, approve and revoke, and the Settings → Agents page drives it. A pending agent's fingerprint is withheld: the admin pastes the one printed on the target. P2: Settings → Agents → Browse lists an agent's exported roots and downloads files (read-only) through /api/agents/{id}/fs; the client re-validates every name and re-checks each download's byte count and SHA-256, and aborts a download that fails mid-stream. P3: on rw roots the Browse page uploads (streamed, hashed, replace only after confirming), creates folders, renames and changes permissions where allowed; there is no delete. P5: registers approver passkeys and prints the [[approvers]] snippet; deletes run navigator.credentials.get on the agent's challenge and forward the assertion unchanged; Rotate hub key begins and finishes fbhub's key rotation (re-auth).",
       "sources": [
         {
           "path": "proto/hub/v1/hub.proto",
           "line": 12,
-          "end_line": 99,
+          "end_line": 103,
           "label": "fbhub.v1.Hub service"
         }
       ]
@@ -196,14 +196,14 @@
         },
         {
           "path": "crates/agent/src/approve.rs",
-          "line": 260,
-          "end_line": 375,
-          "label": "passkey approval: begin + verify"
+          "line": 294,
+          "end_line": 396,
+          "label": "passkey approvals: begin + verify (all ops)"
         },
         {
           "path": "crates/agent/src/service.rs",
-          "line": 811,
-          "end_line": 829,
+          "line": 886,
+          "end_line": 903,
           "label": "TrustHubKey"
         }
       ]
@@ -224,8 +224,8 @@
         },
         {
           "path": "crates/agent/src/config.rs",
-          "line": 254,
-          "end_line": 300,
+          "line": 298,
+          "end_line": 339,
           "label": "config load/parse"
         },
         {
@@ -240,26 +240,26 @@
       "id": "roots",
       "type": "security",
       "label": "Exported roots",
-      "sublabel": "[[roots]] · cap-std each · ro or rw · delete only with a passkey",
+      "sublabel": "[[roots]] · cap-std · ro or rw · passkey-gated ops",
       "tag": "target server",
-      "explanation": "Each root is a cap-std directory capability opened at start (openat2 RESOLVE_BENEATH on Linux). Paths resolve one lstat/readlink at a time without opening anything; deny globs apply to the requested and the resolved path; Open refuses non-regular files and the agent's own key/config by device and inode. Roots that are system directories need allow_dangerous_root; a root containing the key or config is always refused. P3: roots marked mode = \"rw\" accept atomic uploads (temp file, verified SHA-256 trailer, fsync, RENAME_NOREPLACE), mkdir, rename and opt-in chmod, each through a parent directory opened beneath the root. There is no delete. A writable root must also be in the systemd unit's ReadWritePaths. P5: roots with delete = \"passkey\" (rw only) allow delete, each approved by a passkey; a recursive delete is refused whole if anything inside is denied or protected.",
+      "explanation": "Each root is a cap-std directory capability opened at start (openat2 RESOLVE_BENEATH on Linux). Paths resolve one lstat/readlink at a time without opening anything; deny globs apply to the requested and the resolved path; Open refuses non-regular files and the agent's own key/config by device and inode. Roots that are system directories need allow_dangerous_root; a root containing the key or config is always refused. P3: roots marked mode = \"rw\" accept atomic uploads (temp file, verified SHA-256 trailer, fsync, RENAME_NOREPLACE), mkdir, rename and opt-in chmod, each through a parent directory opened beneath the root. A writable root must also be in the systemd unit's ReadWritePaths. P5: roots with delete = \"passkey\" (rw only) allow delete, each approved by a passkey; a recursive delete is refused whole if anything inside is denied or protected. overwrite = \"passkey\" gates replacing an existing file (upload or rename onto it) and rename = \"passkey\" gates every rename; both default to \"allow\". Without an approval a gated replace is downgraded to RENAME_NOREPLACE, so a file that appears mid-upload is never clobbered.",
       "sources": [
         {
           "path": "crates/agent/src/files.rs",
-          "line": 247,
-          "end_line": 294,
+          "line": 252,
+          "end_line": 298,
           "label": "load roots: dangerous/self checks"
         },
         {
-          "path": "crates/agent/src/files.rs",
-          "line": 561,
-          "end_line": 599,
-          "label": "resolve beneath the root"
+          "path": "crates/agent/src/write.rs",
+          "line": 117,
+          "end_line": 380,
+          "label": "writes + overwrite/rename gates"
         },
         {
           "path": "crates/agent/src/write.rs",
-          "line": 291,
-          "end_line": 358,
+          "line": 384,
+          "end_line": 454,
           "label": "delete: target + walk"
         }
       ]
@@ -376,7 +376,7 @@
     {
       "from": "fbhub",
       "to": "agent",
-      "label": "reverse gRPC: Hello · Heartbeat · Revoke · files · Delete · TrustHubKey",
+      "label": "reverse gRPC: Hello · Heartbeat · Revoke · files · approvals · TrustHubKey",
       "variant": "emphasis"
     },
     {
@@ -387,7 +387,7 @@
     {
       "from": "agent",
       "to": "roots",
-      "label": "jailed reads; writes on rw; passkey deletes"
+      "label": "jailed reads; writes on rw; passkey-gated ops"
     },
     {
       "from": "agent",
@@ -405,7 +405,7 @@
         "Unknown keys pass TLS only while a token is outstanding, and only to enroll",
         "Every agent answer is re-validated by fbhub and again by filebrowser; downloads carry a SHA-256 trailer",
         "Kernel layers on each agent: Landlock + systemd sandbox around the cap-std jail; releases verified by SSH signature before install",
-        "Deletes need a passkey approval the agent verifies itself: filebrowser and fbhub can request, never approve"
+        "Deletes, and overwrites or renames on gated roots, need a passkey approval the agent verifies itself: filebrowser and fbhub can request, never approve"
       ]
     },
     {
@@ -423,7 +423,7 @@
       "items": [
         "fbhub key rotation: next key announced over pinned sessions; finish retires the old key on every agent",
         "Releases: CycloneDX SBOM per binary inside the signed tarball; macOS launchd package (reduced isolation)",
-        "Residual: overwrite and rename on rw roots are not passkey-gated; keep roots ro unless writes are needed"
+        "Residual: new files, chmod, and overwrite/rename on roots left at \"allow\" need only mode = rw; keep roots ro unless writes are needed"
       ]
     }
   ]
