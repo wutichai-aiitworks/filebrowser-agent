@@ -26,7 +26,7 @@ pub mod pb {
 
 use pb::agent_server::Agent;
 use pb::{
-    BeginDeleteRequest, BeginDeleteResponse, ChmodRequest, DeleteRequest, DeleteResponse, DirChunk,
+    ApprovalChallenge, BeginApprovalRequest, ChmodRequest, DeleteRequest, DeleteResponse, DirChunk,
     EnrollRequest, EnrollResponse, EnrollResultRequest, EnrollResultResponse, FileInfo,
     HeartbeatEvent, HeartbeatRequest, HelloRequest, HelloResponse, OpenChunk, OpenRequest,
     OpenTrailer, PathRequest, PutMsg, PutTrailer, RealPathResponse, RenameRequest, RevokeRequest,
@@ -354,6 +354,36 @@ fn code_name(c: tonic::Code) -> &'static str {
     }
 }
 
+/// P5: the assertion carried by a request.
+fn assertion(a: Option<pb::Approval>) -> crate::approve::Assertion {
+    let a = a.unwrap_or_default();
+    crate::approve::Assertion {
+        credential_id: a.credential_id,
+        authenticator_data: a.authenticator_data,
+        client_data_json: a.client_data_json,
+        signature: a.signature,
+    }
+}
+
+/// P5: verifies the approval a request carries for `op`, if it carries
+/// one (a nonce). `Ok(None)`: none was sent; the file op then decides
+/// whether it needed one. Returns the approver's name.
+fn approval(
+    files: &Files,
+    op: &crate::approve::Op,
+    nonce: &[u8],
+    a: Option<pb::Approval>,
+) -> Result<Option<String>, FsError> {
+    if nonce.is_empty() {
+        return Ok(None);
+    }
+    files
+        .approvals()
+        .verify(op, nonce, &assertion(a))
+        .map(Some)
+        .map_err(|e| FsError::Approval(e.to_string()))
+}
+
 /// Maps a refused file op to the code the hub passes on.
 pub fn status_of(e: FsError) -> Status {
     let msg = e.to_string();
@@ -640,7 +670,14 @@ impl Agent for AgentService {
         let (files, permit) = (a.files.clone(), a.permit);
         let job = tokio::task::spawn_blocking(move || {
             let _slot = permit;
-            let up = files.begin_put(&header.path, header.replace, header.limit)?;
+            let op = crate::approve::Op::Overwrite {
+                path: header.path.clone(),
+            };
+            let who = approval(&files, &op, &header.nonce, header.approval)?;
+            let up = files.begin_put(&header.path, header.replace, header.limit, who.is_some())?;
+            if let Some(who) = who {
+                tracing::warn!(target: "agent-op", op = "overwrite", path = %header.path, approved_by = %who, "overwrite with passkey approval");
+            }
             run_upload(up, rx, header.mtime_unix_ms)
         });
         let fed = feed_upload(&mut st, &tx, t).await;
@@ -684,7 +721,19 @@ impl Agent for AgentService {
             "rename",
             req,
             |m| format!("{} -> {}", m.from, m.to),
-            |f, m| f.rename(&m.from, &m.to, m.replace),
+            |f, m| {
+                let op = crate::approve::Op::Rename {
+                    from: m.from.clone(),
+                    to: m.to.clone(),
+                    replace: m.replace,
+                };
+                let who = approval(f, &op, &m.nonce, m.approval)?;
+                let i = f.rename(&m.from, &m.to, m.replace, who.is_some())?;
+                if let Some(who) = who {
+                    tracing::warn!(target: "agent-op", op = "rename", from = %m.from, to = %m.to, replace = m.replace, approved_by = %who, "renamed with passkey approval");
+                }
+                Ok(i)
+            },
         )
         .await
     }
@@ -743,24 +792,52 @@ impl Agent for AgentService {
         Ok(Response::new(RotateCommitResponse {}))
     }
 
-    /// P5: a challenge for deleting `path`, after checking the delete would
-    /// be allowed at all (so nobody is asked to approve a refusal).
-    async fn begin_delete(
+    /// P5: a challenge for one gated operation, after checking it would be
+    /// allowed at all (so nobody is asked to approve a refusal).
+    async fn begin_approval(
         &self,
-        req: Request<BeginDeleteRequest>,
-    ) -> Result<Response<BeginDeleteResponse>, Status> {
+        req: Request<BeginApprovalRequest>,
+    ) -> Result<Response<ApprovalChallenge>, Status> {
+        use crate::approve::Op;
+        use pb::begin_approval_request::Op as P;
         let id = self.agent_id.clone();
         self.unary(
-            "delete-begin",
+            "approve-begin",
             req,
-            |m| m.path.clone(),
+            |m| match &m.op {
+                Some(P::Delete(d)) => format!("delete {}", d.path),
+                Some(P::Overwrite(o)) => format!("overwrite {}", o.path),
+                Some(P::Rename(r)) => format!("rename {} -> {}", r.from, r.to),
+                None => String::new(),
+            },
             move |f, m| {
-                f.delete_target(&m.path)?;
+                let op = match m.op {
+                    Some(P::Delete(d)) => {
+                        f.delete_target(&d.path)?;
+                        Op::Delete {
+                            path: d.path,
+                            recursive: d.recursive,
+                        }
+                    }
+                    Some(P::Overwrite(o)) => {
+                        f.overwrite_target(&o.path)?;
+                        Op::Overwrite { path: o.path }
+                    }
+                    Some(P::Rename(r)) => {
+                        f.rename_approval_target(&r.from, &r.to, r.replace)?;
+                        Op::Rename {
+                            from: r.from,
+                            to: r.to,
+                            replace: r.replace,
+                        }
+                    }
+                    None => return Err(FsError::Invalid("no operation to approve")),
+                };
                 let c = f
                     .approvals()
-                    .begin(&id, &m.path, m.recursive)
+                    .begin(&id, op)
                     .map_err(|e| FsError::Approval(e.to_string()))?;
-                Ok(BeginDeleteResponse {
+                Ok(ApprovalChallenge {
                     nonce: c.nonce.to_vec(),
                     challenge: c.challenge.to_vec(),
                     expires_unix_ms: c.expires_unix_ms,
@@ -789,16 +866,13 @@ impl Agent for AgentService {
             req,
             |m| format!("{} recursive={}", m.path, m.recursive),
             |f, m| {
-                let a = m.approval.unwrap_or_default();
-                let assertion = crate::approve::Assertion {
-                    credential_id: a.credential_id,
-                    authenticator_data: a.authenticator_data,
-                    client_data_json: a.client_data_json,
-                    signature: a.signature,
+                let op = crate::approve::Op::Delete {
+                    path: m.path.clone(),
+                    recursive: m.recursive,
                 };
                 let who = f
                     .approvals()
-                    .verify(&m.path, m.recursive, &m.nonce, &assertion)
+                    .verify(&op, &m.nonce, &assertion(m.approval))
                     .map_err(|e| FsError::Approval(e.to_string()))?;
                 let n = f.delete(&m.path, m.recursive)?;
                 tracing::warn!(target: "agent-op", op = "delete", path = %m.path, approved_by = %who, n, "deleted with passkey approval");

@@ -21,6 +21,8 @@ fn root(name: &str, path: &Path, mode: Mode, delete: Delete) -> Root {
         chmod: false,
         max_file_bytes: 1 << 20,
         delete,
+        overwrite: Default::default(),
+        rename: Default::default(),
     }
 }
 

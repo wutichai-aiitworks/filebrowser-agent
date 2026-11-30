@@ -1,6 +1,12 @@
-//! P3 writes on roots the local policy marks `mode = "rw"`. There is no
-//! delete: nothing here removes a file the control plane named (the only
-//! removal is of this module's own temporary upload file).
+//! P3 writes on roots the local policy marks `mode = "rw"`. Delete (P5,
+//! passkey-approved) is at the end of this file.
+//!
+//! P5: on a root with `overwrite = "passkey"`, replacing an existing file
+//! (Put or Rename with `replace`) needs a verified passkey approval;
+//! without one `replace` is treated as false, so the kernel's no-replace
+//! rename refuses a file that appears meanwhile. On a root with
+//! `rename = "passkey"`, every rename needs one. The approval itself is
+//! checked by the caller (`service.rs`) before these run.
 //!
 //! Every write resolves the *parent* directory inside the root (the same
 //! non-opening resolver and deny checks as reads), opens it as its own
@@ -29,7 +35,7 @@ use rustix::fs::{RenameFlags, renameat_with};
 
 use fbagent_core::path::{self, VPath};
 
-use crate::config::Mode;
+use crate::config::{Gate, Mode};
 use crate::files::{Files, FsError, Root, info, io_err, resolve_beneath, virtual_path};
 use crate::service::pb;
 
@@ -108,14 +114,26 @@ impl Files {
         Ok(())
     }
 
-    /// Starts a `Put`; finish it with [`Upload::commit`].
-    pub fn begin_put(&self, p: &str, replace: bool, limit: u64) -> Result<Upload, FsError> {
+    /// Starts a `Put`; finish it with [`Upload::commit`]. `approved`: a
+    /// passkey approved overwriting `p` (needed for `replace` on a root
+    /// with overwrite = "passkey").
+    pub fn begin_put(
+        &self,
+        p: &str,
+        replace: bool,
+        limit: u64,
+        approved: bool,
+    ) -> Result<Upload, FsError> {
         let t = self.target(p)?;
+        let gated = t.root.overwrite == Gate::Passkey && !approved;
         let mut mode = NEW_FILE_MODE;
         match t.parent.symlink_metadata(&t.name) {
             Ok(md) => {
                 if !replace {
                     return Err(FsError::Exists);
+                }
+                if gated {
+                    return Err(needs_approval("replacing an existing file"));
                 }
                 if md.is_dir() {
                     return Err(FsError::NotFile);
@@ -145,7 +163,8 @@ impl Files {
             written: 0,
             limit,
             hash: Some(digest::Context::new(&digest::SHA256)),
-            replace,
+            // Unapproved on a gated root: never replace whatever appears.
+            replace: replace && !gated,
             mode,
             done: false,
             vpath: t.vpath,
@@ -214,10 +233,16 @@ impl Files {
         Ok(info(path::parse(p)?.name(), &md))
     }
 
-    /// `Rename` within one root. The source's last component is moved
-    /// itself (a symlink is moved, not followed). Without `replace`, an
-    /// existing target is [`FsError::Exists`], atomically.
-    pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<pb::FileInfo, FsError> {
+    /// The source and destination of a rename within one root, checked
+    /// (source present and not protected; a destination to replace is a
+    /// file, not protected). Returns them and whether the destination
+    /// exists.
+    fn rename_targets(
+        &self,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<(Target<'_>, Target<'_>, bool), FsError> {
         let same_root = match (path::parse(from)?, path::parse(to)?) {
             (VPath::InRoot { root: a, .. }, VPath::InRoot { root: b, .. }) => a == b,
             _ => false,
@@ -229,15 +254,42 @@ impl Files {
         let dst = self.target(to)?;
         let md = src.parent.symlink_metadata(&src.name).map_err(io_err)?;
         self.not_protected(&md)?;
-        let flags = if replace {
-            match dst.parent.symlink_metadata(&dst.name) {
-                Ok(d) if d.is_dir() => {
-                    return Err(FsError::Invalid("only a file can be replaced"));
-                }
-                Ok(d) => self.not_protected(&d)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_err(e)),
+        let exists = match dst.parent.symlink_metadata(&dst.name) {
+            Ok(d) if replace && d.is_dir() => {
+                return Err(FsError::Invalid("only a file can be replaced"));
             }
+            Ok(d) => {
+                self.not_protected(&d)?;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(io_err(e)),
+        };
+        Ok((src, dst, exists))
+    }
+
+    /// `Rename` within one root. The source's last component is moved
+    /// itself (a symlink is moved, not followed). Without `replace`, an
+    /// existing target is [`FsError::Exists`], atomically. `approved`: a
+    /// passkey approved exactly this rename (needed on a root with
+    /// rename = "passkey", and to replace on one with overwrite = "passkey").
+    pub fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        replace: bool,
+        approved: bool,
+    ) -> Result<pb::FileInfo, FsError> {
+        let (src, dst, exists) = self.rename_targets(from, to, replace)?;
+        if src.root.rename == Gate::Passkey && !approved {
+            return Err(needs_approval("renaming on this root"));
+        }
+        let gated = src.root.overwrite == Gate::Passkey && !approved;
+        if replace && gated && exists {
+            return Err(needs_approval("replacing an existing file"));
+        }
+        // Unapproved on a gated root: never replace whatever appears.
+        let flags = if replace && !gated {
             RenameFlags::empty()
         } else {
             RenameFlags::NOREPLACE
@@ -281,6 +333,50 @@ impl Files {
             .map_err(io_err)?;
         let md = dir.symlink_metadata(name).map_err(io_err)?;
         Ok(info(path::parse(p)?.name(), &md))
+    }
+}
+
+/// The refusal of a gated operation without an approval.
+fn needs_approval(what: &str) -> FsError {
+    FsError::Approval(format!("{what} needs a passkey approval"))
+}
+
+impl Files {
+    /// P5: refuses to issue a challenge for an overwrite the policy doesn't
+    /// gate or wouldn't allow: `p` must be an existing file (not protected)
+    /// on an "rw" root with overwrite = "passkey".
+    pub fn overwrite_target(&self, p: &str) -> Result<(), FsError> {
+        let t = self.target(p)?;
+        if t.root.overwrite != Gate::Passkey {
+            return Err(FsError::Invalid(
+                "overwriting on this root needs no approval",
+            ));
+        }
+        let md = t.parent.symlink_metadata(&t.name).map_err(io_err)?;
+        if md.is_dir() {
+            return Err(FsError::NotFile);
+        }
+        self.not_protected(&md)
+    }
+
+    /// P5: the same for a rename: it must be allowed, and gated (rename =
+    /// "passkey", or replacing an existing file on overwrite = "passkey").
+    pub fn rename_approval_target(
+        &self,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<(), FsError> {
+        let (src, _, exists) = self.rename_targets(from, to, replace)?;
+        let gated = src.root.rename == Gate::Passkey
+            || (replace && exists && src.root.overwrite == Gate::Passkey);
+        if !gated {
+            return Err(FsError::Invalid("this rename needs no approval"));
+        }
+        if exists && !replace {
+            return Err(FsError::Exists);
+        }
+        Ok(())
     }
 }
 

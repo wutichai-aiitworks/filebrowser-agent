@@ -382,6 +382,8 @@ async fn file_access_over_the_control_api() {
                 chmod: false,
                 max_file_bytes: filebrowser_agent::config::DEFAULT_MAX_FILE_BYTES,
                 delete: Default::default(),
+                overwrite: Default::default(),
+                rename: Default::default(),
             }],
             limits: Limits::default(),
             deny_globs: vec!["**/*.pem".into()],
@@ -541,6 +543,8 @@ async fn writes_over_the_control_api() {
         chmod: false,
         max_file_bytes: 64,
         delete: Default::default(),
+        overwrite: Default::default(),
+        rename: Default::default(),
     };
     let files = Files::load(
         &Policy {
@@ -595,6 +599,8 @@ async fn writes_over_the_control_api() {
                 replace,
                 limit: 0,
                 mtime_unix_ms: 0,
+                nonce: vec![],
+                approval: None,
             })),
         }];
         for ch in data.chunks(5) {
@@ -687,6 +693,8 @@ async fn writes_over_the_control_api() {
         from: from.into(),
         to: to.into(),
         replace,
+        nonce: vec![],
+        approval: None,
     };
     let i = c
         .rename(ren("/rw/new.txt", "/rw/a/moved.txt", false))
@@ -725,27 +733,40 @@ async fn writes_over_the_control_api() {
     cancel.cancel();
 }
 
-/// P5 end to end: a delete through the control socket happens only with a
-/// passkey assertion the agent verifies; fbhub alone can't approve one.
+/// P5 end to end: a delete, an overwrite or a gated rename through the
+/// control socket happens only with a passkey assertion the agent verifies
+/// for exactly that operation; fbhub alone can't approve one.
 #[tokio::test]
-async fn passkey_delete_over_the_control_api() {
+async fn passkey_approvals_over_the_control_api() {
     use aws_lc_rs::digest;
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
     use data_encoding::{BASE64, BASE64URL_NOPAD};
-    use fbhub::pb::hub::{Approval, BeginDeleteFileRequest, DeleteFileRequest};
+    use fbhub::pb::hub::begin_approval_file_request::Op as H;
+    use fbhub::pb::hub::put_file_msg::Part;
+    use fbhub::pb::hub::{
+        Approval, BeginApprovalFileRequest, DeleteFileRequest, DeleteOp, OverwriteOp,
+        PutFileHeader, PutFileMsg, PutFileTrailer, RenameFileRequest, RenameOp,
+    };
     use filebrowser_agent::approve::{Approvals, P256_SPKI_PREFIX, RawApprover};
-    use filebrowser_agent::config::{Delete, Limits, Mode, Policy, Root};
+    use filebrowser_agent::config::{Delete, Gate, Limits, Mode, Policy, Root};
     use filebrowser_agent::files::Files;
 
     let data = tempfile::tempdir().unwrap();
     let base = data.path().canonicalize().unwrap();
-    std::fs::create_dir_all(base.join("del")).unwrap();
-    std::fs::create_dir_all(base.join("keep")).unwrap();
-    for f in ["del/a.txt", "del/b.txt", "keep/c.txt"] {
+    for d in ["del", "keep", "gate"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    for f in [
+        "del/a.txt",
+        "del/b.txt",
+        "keep/c.txt",
+        "gate/g.txt",
+        "gate/h.txt",
+    ] {
         std::fs::write(base.join(f), "x").unwrap();
     }
-    let root = |name: &str, delete| Root {
+    let root = |name: &str, delete, gate| Root {
         name: name.into(),
         path: base.join(name),
         mode: Mode::Rw,
@@ -753,10 +774,16 @@ async fn passkey_delete_over_the_control_api() {
         chmod: false,
         max_file_bytes: 1 << 20,
         delete,
+        overwrite: gate,
+        rename: gate,
     };
     let mut files = Files::load(
         &Policy {
-            roots: vec![root("del", Delete::Passkey), root("keep", Delete::Never)],
+            roots: vec![
+                root("del", Delete::Passkey, Gate::Allow),
+                root("keep", Delete::Never, Gate::Allow),
+                root("gate", Delete::Never, Gate::Passkey),
+            ],
             limits: Limits::default(),
             deny_globs: vec![],
         },
@@ -832,10 +859,12 @@ async fn passkey_delete_over_the_control_api() {
                 .to_vec(),
         }
     };
-    let begin = |p: &str| BeginDeleteFileRequest {
+    let begin = |p: &str| BeginApprovalFileRequest {
         agent_id: id.clone(),
-        path: p.into(),
-        recursive: false,
+        op: Some(H::Delete(DeleteOp {
+            path: p.into(),
+            recursive: false,
+        })),
     };
     let del = |p: &str, nonce: Vec<u8>, approval| DeleteFileRequest {
         agent_id: id.clone(),
@@ -846,7 +875,7 @@ async fn passkey_delete_over_the_control_api() {
     };
 
     let ch = c
-        .begin_delete(begin("/del/a.txt"))
+        .begin_approval(begin("/del/a.txt"))
         .await
         .unwrap()
         .into_inner();
@@ -866,7 +895,7 @@ async fn passkey_delete_over_the_control_api() {
     // fbhub (or anyone without the passkey) can't approve: forged, replayed,
     // or no approval at all.
     let ch = c
-        .begin_delete(begin("/del/b.txt"))
+        .begin_approval(begin("/del/b.txt"))
         .await
         .unwrap()
         .into_inner();
@@ -896,12 +925,161 @@ async fn passkey_delete_over_the_control_api() {
         .unwrap_err();
     assert_eq!(e.code(), Code::PermissionDenied);
     assert!(base.join("del/b.txt").exists());
-    let e = c.begin_delete(begin("/keep/c.txt")).await.unwrap_err();
+    let e = c.begin_approval(begin("/keep/c.txt")).await.unwrap_err();
     assert_eq!(
         e.code(),
         Code::PermissionDenied,
         "root without delete = passkey"
     );
     assert!(base.join("keep/c.txt").exists());
+
+    // Overwrite on /gate (overwrite = "passkey"): refused without an
+    // approval, done with one, and an approval for one file is useless for
+    // another.
+    let put = |path: &str, data: &[u8], nonce: Vec<u8>, approval| {
+        let sha = digest::digest(&digest::SHA256, data).as_ref().to_vec();
+        let msgs = vec![
+            PutFileMsg {
+                part: Some(Part::Header(PutFileHeader {
+                    agent_id: id.clone(),
+                    path: path.into(),
+                    replace: true,
+                    limit: 0,
+                    mtime_unix_ms: 0,
+                    nonce,
+                    approval,
+                })),
+            },
+            PutFileMsg {
+                part: Some(Part::Data(data.to_vec())),
+            },
+            PutFileMsg {
+                part: Some(Part::Trailer(PutFileTrailer {
+                    bytes: data.len() as u64,
+                    sha256: sha,
+                })),
+            },
+        ];
+        tokio_stream::iter(msgs)
+    };
+    let overwrite = |p: &str| BeginApprovalFileRequest {
+        agent_id: id.clone(),
+        op: Some(H::Overwrite(OverwriteOp { path: p.into() })),
+    };
+    let read = |f: &str| std::fs::read_to_string(base.join(f)).unwrap();
+    let e = c
+        .put(put("/gate/g.txt", b"evil", vec![], None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied, "{e:?}");
+    assert_eq!(read("gate/g.txt"), "x");
+    let ch = c
+        .begin_approval(overwrite("/gate/g.txt"))
+        .await
+        .unwrap()
+        .into_inner();
+    let e = c
+        .put(put(
+            "/gate/h.txt",
+            b"evil",
+            ch.nonce.clone(),
+            Some(assert(&ch.challenge)),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied, "approved g, not h");
+    assert_eq!(read("gate/h.txt"), "x");
+    let ch = c
+        .begin_approval(overwrite("/gate/g.txt"))
+        .await
+        .unwrap()
+        .into_inner();
+    c.put(put(
+        "/gate/g.txt",
+        b"new",
+        ch.nonce.clone(),
+        Some(assert(&ch.challenge)),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(read("gate/g.txt"), "new");
+    let e = c
+        .begin_approval(overwrite("/keep/c.txt"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument, "not gated: no challenge");
+
+    // Rename on /gate (rename = "passkey"): fbhub refuses one without an
+    // approval before asking the agent; an approval binds from, to and
+    // replace.
+    let ren = |from: &str, to: &str, nonce: Vec<u8>, approval| RenameFileRequest {
+        agent_id: id.clone(),
+        from: from.into(),
+        to: to.into(),
+        replace: false,
+        nonce,
+        approval,
+    };
+    let rename = |from: &str, to: &str| BeginApprovalFileRequest {
+        agent_id: id.clone(),
+        op: Some(H::Rename(RenameOp {
+            from: from.into(),
+            to: to.into(),
+            replace: false,
+        })),
+    };
+    let e = c
+        .rename(ren("/gate/h.txt", "/gate/i.txt", vec![], None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    let ch = c
+        .begin_approval(rename("/gate/h.txt", "/gate/i.txt"))
+        .await
+        .unwrap()
+        .into_inner();
+    let e = c
+        .rename(ren(
+            "/gate/h.txt",
+            "/gate/j.txt",
+            ch.nonce.clone(),
+            Some(assert(&ch.challenge)),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied, "other destination");
+    assert!(base.join("gate/h.txt").exists());
+    let ch = c
+        .begin_approval(rename("/gate/h.txt", "/gate/i.txt"))
+        .await
+        .unwrap()
+        .into_inner();
+    c.rename(ren(
+        "/gate/h.txt",
+        "/gate/i.txt",
+        ch.nonce.clone(),
+        Some(assert(&ch.challenge)),
+    ))
+    .await
+    .unwrap();
+    assert!(base.join("gate/i.txt").exists() && !base.join("gate/h.txt").exists());
+    let listed = c
+        .list_agents(fbhub::pb::hub::ListAgentsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let gate = listed.agents[0]
+        .policy
+        .as_ref()
+        .unwrap()
+        .roots
+        .iter()
+        .find(|r| r.name == "gate")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (gate.overwrite.as_str(), gate.rename.as_str()),
+        ("passkey", "passkey")
+    );
     cancel.cancel();
 }

@@ -21,9 +21,9 @@ name = "logs"                 # [A-Za-z0-9._-], at most 64
 path = "/var/log/app"         # absolute; resolved once at start
 mode = "ro"                   # the default; "rw" must be explicit
 
-# A writable root (P3): Put, CreateExcl, MkdirAll and Rename. There is no
-# delete in v1; no setting enables one. Also list the path in the systemd
-# unit's ReadWritePaths=.
+# A writable root (P3): Put, CreateExcl, MkdirAll and Rename; delete only
+# with delete = "passkey" (P5). Also list the path in the systemd unit's
+# ReadWritePaths=.
 # [[roots]]
 # name = "www"
 # path = "/srv/www"
@@ -31,6 +31,9 @@ mode = "ro"                   # the default; "rw" must be explicit
 # chmod = false                # true allows permission bits 0-0777 only
 # delete = "never"             # P5: "passkey" allows delete, each one approved
 #                              # by an [[approvers]] passkey (verified here)
+# overwrite = "allow"          # P5: "passkey": replacing an existing file
+#                              # (upload or rename onto it) needs an approval
+# rename = "allow"             # P5: "passkey": every rename/move needs one
 # max_file_bytes = 2147483648  # cap on one upload (default 2 GiB)
 
 [limits]                      # all optional; these are the defaults
@@ -58,10 +61,11 @@ socket = "/run/filebrowser-agent/ctl.sock"
 #   "off"          don't sandbox
 landlock = "required"
 
-# P5: people whose passkeys may approve deletes on roots with
-# delete = "passkey". Register a passkey in filebrowser (Settings > Agents >
-# Approver passkeys) and paste the snippet it shows. The agent verifies every
-# approval itself, so a compromised filebrowser or fbhub can't delete.
+# P5: people whose passkeys may approve gated operations (delete, overwrite
+# or rename = "passkey"). Register a passkey in filebrowser (Settings >
+# Agents > Approver passkeys) and paste the snippet it shows. The agent
+# verifies every approval itself, so a compromised filebrowser or fbhub
+# can't delete, overwrite or rename on a gated root.
 # [[approvers]]
 # name = "alice"
 # credential_id = "…"          # base64url, from filebrowser

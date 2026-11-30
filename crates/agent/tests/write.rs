@@ -35,6 +35,8 @@ fn root(name: &str, path: &Path, mode: Mode, chmod: bool, max: u64) -> Root {
         chmod,
         max_file_bytes: max,
         delete: Default::default(),
+        overwrite: Default::default(),
+        rename: Default::default(),
     }
 }
 
@@ -85,7 +87,7 @@ fn sha(d: &[u8]) -> Vec<u8> {
 }
 
 fn put(f: &Files, p: &str, data: &[u8], replace: bool) -> Result<pb::FileInfo, FsError> {
-    let mut up = f.begin_put(p, replace, 0)?;
+    let mut up = f.begin_put(p, replace, 0, false)?;
     for c in data.chunks(7) {
         up.write(c)?;
     }
@@ -161,7 +163,7 @@ fn put_never_overwrites_by_accident() {
     assert_eq!(std::fs::read_to_string(fx.rw.join("a.txt")).unwrap(), "old");
     // The no-replace rename is the real guarantee: a file appearing after
     // the early check still isn't overwritten.
-    let mut up = fx.files.begin_put("/rw/late.txt", false, 0).unwrap();
+    let mut up = fx.files.begin_put("/rw/late.txt", false, 0, false).unwrap();
     up.write(b"mine").unwrap();
     std::fs::write(fx.rw.join("late.txt"), "theirs").unwrap();
     assert!(is(up.commit(4, &sha(b"mine"), 0), |e| matches!(
@@ -182,28 +184,28 @@ fn put_never_overwrites_by_accident() {
 #[test]
 fn bad_trailers_sizes_and_abandoned_uploads_leave_nothing() {
     let fx = fx_with(false, 10);
-    let mut up = fx.files.begin_put("/rw/h.txt", false, 0).unwrap();
+    let mut up = fx.files.begin_put("/rw/h.txt", false, 0, false).unwrap();
     up.write(b"abc").unwrap();
     assert!(is(up.commit(3, &sha(b"abd"), 0), |e| matches!(
         e,
         FsError::Integrity
     )));
-    let mut up = fx.files.begin_put("/rw/n.txt", false, 0).unwrap();
+    let mut up = fx.files.begin_put("/rw/n.txt", false, 0, false).unwrap();
     up.write(b"abc").unwrap();
     assert!(is(up.commit(4, &sha(b"abc"), 0), |e| matches!(
         e,
         FsError::Integrity
     )));
     // Root cap (10 bytes) and a smaller per-request limit.
-    let mut up = fx.files.begin_put("/rw/big.txt", false, 0).unwrap();
+    let mut up = fx.files.begin_put("/rw/big.txt", false, 0, false).unwrap();
     assert!(is(up.write(&[0u8; 11]), |e| matches!(e, FsError::TooLarge)));
     drop(up);
-    let mut up = fx.files.begin_put("/rw/lim.txt", false, 4).unwrap();
+    let mut up = fx.files.begin_put("/rw/lim.txt", false, 4, false).unwrap();
     up.write(b"1234").unwrap();
     assert!(is(up.write(b"5"), |e| matches!(e, FsError::TooLarge)));
     drop(up);
     // Abandoned mid-way (the stream ended): dropped without commit.
-    let mut up = fx.files.begin_put("/rw/gone.txt", false, 0).unwrap();
+    let mut up = fx.files.begin_put("/rw/gone.txt", false, 0, false).unwrap();
     up.write(b"partial").unwrap();
     drop(up);
     for n in ["h.txt", "n.txt", "big.txt", "lim.txt", "gone.txt"] {
@@ -217,18 +219,21 @@ fn read_only_roots_top_and_roots_themselves_refuse_writes() {
     let fx = fx_with(true, 1 << 20);
     let f = &fx.files;
     let denied = |e: &FsError| matches!(e, FsError::Denied(_));
-    assert!(is(f.begin_put("/ro/x", false, 0).map(|_| ()), denied));
+    assert!(is(
+        f.begin_put("/ro/x", false, 0, false).map(|_| ()),
+        denied
+    ));
     assert!(is(f.create_excl("/ro/x"), denied));
     assert!(is(f.mkdir_all("/ro/d"), denied));
-    assert!(is(f.rename("/ro/r.txt", "/ro/s.txt", false), denied));
+    assert!(is(f.rename("/ro/r.txt", "/ro/s.txt", false, false), denied));
     assert!(is(f.chmod("/ro/r.txt", 0o600), denied));
     assert_eq!(std::fs::read_dir(&fx.ro).unwrap().count(), 1);
     let invalid = |e: &FsError| matches!(e, FsError::Invalid(_));
-    assert!(is(f.begin_put("/", false, 0).map(|_| ()), invalid));
-    assert!(is(f.begin_put("/rw", true, 0).map(|_| ()), invalid));
+    assert!(is(f.begin_put("/", false, 0, false).map(|_| ()), invalid));
+    assert!(is(f.begin_put("/rw", true, 0, false).map(|_| ()), invalid));
     assert!(is(f.chmod("/rw", 0o700), invalid));
     for p in ["/rw/../outside/x", "/rw//x", "/rw/a\0", "rw/x", "/nope/x"] {
-        assert!(f.begin_put(p, false, 0).is_err(), "{p:?}");
+        assert!(f.begin_put(p, false, 0, false).is_err(), "{p:?}");
         assert!(f.mkdir_all(p).is_err(), "{p:?}");
     }
 }
@@ -243,7 +248,7 @@ fn symlinks_and_deny_globs_never_redirect_a_write() {
     assert!(is(f.create_excl("/rw/dir_out/x.txt"), denied));
     assert!(is(f.mkdir_all("/rw/dir_out/d"), denied));
     assert!(is(
-        f.rename("/rw/a.txt", "/rw/dir_out/a.txt", false),
+        f.rename("/rw/a.txt", "/rw/dir_out/a.txt", false, false),
         denied
     ));
     // Target is a link out: no-replace refuses; replace swaps the link
@@ -264,7 +269,7 @@ fn symlinks_and_deny_globs_never_redirect_a_write() {
         assert!(is(put(f, p, b"x", false), denied), "{p}");
         assert!(is(f.mkdir_all(&format!("{p}/d")), denied), "{p}");
     }
-    assert!(is(f.rename("/rw/a.txt", "/rw/a.pem", false), denied));
+    assert!(is(f.rename("/rw/a.txt", "/rw/a.pem", false, false), denied));
     outside_untouched(&fx);
     no_temp(&fx.rw);
 }
@@ -307,44 +312,47 @@ fn rename_rules() {
     let fx = fx();
     let f = &fx.files;
     std::fs::write(fx.rw.join("b.txt"), "b").unwrap();
-    assert!(is(f.rename("/rw/a.txt", "/rw/b.txt", false), |e| matches!(
-        e,
-        FsError::Exists
-    )));
+    assert!(is(
+        f.rename("/rw/a.txt", "/rw/b.txt", false, false),
+        |e| matches!(e, FsError::Exists)
+    ));
     assert_eq!(std::fs::read_to_string(fx.rw.join("b.txt")).unwrap(), "b");
-    f.rename("/rw/a.txt", "/rw/b.txt", true).unwrap();
+    f.rename("/rw/a.txt", "/rw/b.txt", true, false).unwrap();
     assert_eq!(std::fs::read_to_string(fx.rw.join("b.txt")).unwrap(), "old");
-    let i = f.rename("/rw/b.txt", "/rw/sub/c.txt", false).unwrap();
+    let i = f
+        .rename("/rw/b.txt", "/rw/sub/c.txt", false, false)
+        .unwrap();
     assert_eq!(i.name, "c.txt");
     f.mkdir_all("/rw/d1/inner").unwrap();
-    assert!(is(f.rename("/rw/sub/c.txt", "/rw/d1", true), |e| matches!(
-        e,
-        FsError::Invalid(_)
-    )));
     assert!(is(
-        f.rename("/rw/d1", "/rw/d1/inner/self", false),
+        f.rename("/rw/sub/c.txt", "/rw/d1", true, false),
         |e| matches!(e, FsError::Invalid(_))
     ));
     assert!(is(
-        f.rename("/rw/sub/c.txt", "/ro/c.txt", false),
+        f.rename("/rw/d1", "/rw/d1/inner/self", false, false),
         |e| matches!(e, FsError::Invalid(_))
     ));
-    assert!(is(f.rename("/rw/nope", "/rw/x", false), |e| matches!(
-        e,
-        FsError::NotFound
-    )));
+    assert!(is(
+        f.rename("/rw/sub/c.txt", "/ro/c.txt", false, false),
+        |e| matches!(e, FsError::Invalid(_))
+    ));
+    assert!(is(
+        f.rename("/rw/nope", "/rw/x", false, false),
+        |e| matches!(e, FsError::NotFound)
+    ));
     // A link is moved itself, not what it points to.
-    f.rename("/rw/file_out", "/rw/moved_link", false).unwrap();
+    f.rename("/rw/file_out", "/rw/moved_link", false, false)
+        .unwrap();
     assert!(
         std::fs::symlink_metadata(fx.rw.join("moved_link"))
             .unwrap()
             .file_type()
             .is_symlink()
     );
-    assert!(is(f.rename("/rw/.ssh", "/rw/open", false), |e| matches!(
-        e,
-        FsError::Denied(_)
-    )));
+    assert!(is(
+        f.rename("/rw/.ssh", "/rw/open", false, false),
+        |e| matches!(e, FsError::Denied(_))
+    ));
     outside_untouched(&fx);
 }
 

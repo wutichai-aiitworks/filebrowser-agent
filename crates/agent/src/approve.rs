@@ -3,10 +3,14 @@
 //! delete, but can't approve one: the approval is a WebAuthn assertion made
 //! by a person with a passkey whose public key root listed in agent.toml.
 //!
+//! Operations that can be gated ([`Op`]): delete (delete = "passkey"),
+//! replacing an existing file (overwrite = "passkey") and rename
+//! (rename = "passkey").
+//!
 //! 1. `begin` hands out a single-use nonce (2 minutes) and the challenge
-//!    `SHA-256(intent)`, where the intent names the agent, operation, path,
-//!    recursion, nonce and expiry. A signature is good for exactly one
-//!    operation.
+//!    `SHA-256(intent)`, where the intent names the agent, the operation
+//!    and its arguments, the nonce and the expiry. A signature is good for
+//!    exactly one operation.
 //! 2. The browser calls `navigator.credentials.get` with that challenge and
 //!    user verification required.
 //! 3. `verify` consumes the nonce (even on failure), then checks, against
@@ -39,7 +43,7 @@ const FLAG_UV: u8 = 0x04;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApproveError {
-    #[error("deletes need a passkey approver in agent.toml, and none is listed")]
+    #[error("approvals need a passkey approver in agent.toml, and none is listed")]
     NoApprovers,
     #[error("unknown or expired approval; start again")]
     NoChallenge,
@@ -177,11 +181,40 @@ fn origin_ok(o: &str, rp_id: &str) -> bool {
     on_rp && scheme_ok && !rest.contains('/')
 }
 
+/// An operation a passkey approves, with every argument that changes what
+/// it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    Delete {
+        path: String,
+        recursive: bool,
+    },
+    /// Replacing the existing file at `path` with an upload.
+    Overwrite {
+        path: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+        replace: bool,
+    },
+}
+
+impl Op {
+    /// Short name, for logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Op::Delete { .. } => "delete",
+            Op::Overwrite { .. } => "overwrite",
+            Op::Rename { .. } => "rename",
+        }
+    }
+}
+
 /// The operation a challenge is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pending {
-    path: String,
-    recursive: bool,
+    op: Op,
     challenge: [u8; 32],
     expires_ms: i64,
     created: u64,
@@ -221,15 +254,15 @@ fn now_ms() -> i64 {
 }
 
 /// The exact text a passkey approves (its SHA-256 is the challenge).
-pub fn intent(
-    agent_id: &str,
-    path: &str,
-    recursive: bool,
-    nonce: &[u8],
-    expires_ms: i64,
-) -> String {
+pub fn intent(agent_id: &str, op: &Op, nonce: &[u8], expires_ms: i64) -> String {
+    let args = match op {
+        Op::Delete { path, recursive } => format!("path={path}\nrecursive={recursive}\n"),
+        Op::Overwrite { path } => format!("path={path}\n"),
+        Op::Rename { from, to, replace } => format!("from={from}\nto={to}\nreplace={replace}\n"),
+    };
     format!(
-        "fbagent-approve/1\nop=delete\nagent={agent_id}\npath={path}\nrecursive={recursive}\nnonce={}\nexpires={expires_ms}\n",
+        "fbagent-approve/1\nop={}\nagent={agent_id}\n{args}nonce={}\nexpires={expires_ms}\n",
+        op.name(),
         BASE64URL_NOPAD.encode(nonce)
     )
 }
@@ -257,20 +290,15 @@ impl Approvals {
         self.approvers.iter().map(|a| a.name.clone()).collect()
     }
 
-    /// Starts an approval for deleting `path` on agent `agent_id`.
-    pub fn begin(
-        &self,
-        agent_id: &str,
-        path: &str,
-        recursive: bool,
-    ) -> Result<Challenge, ApproveError> {
+    /// Starts an approval for `op` on agent `agent_id`.
+    pub fn begin(&self, agent_id: &str, op: Op) -> Result<Challenge, ApproveError> {
         if self.approvers.is_empty() {
             return Err(ApproveError::NoApprovers);
         }
         let mut nonce = [0u8; 32];
         aws_lc_rs::rand::fill(&mut nonce).map_err(|_| ApproveError::Invalid("no randomness"))?;
         let expires_ms = now_ms() + i64::try_from(APPROVAL_TTL.as_millis()).unwrap_or(120_000);
-        let text = intent(agent_id, path, recursive, &nonce, expires_ms);
+        let text = intent(agent_id, &op, &nonce, expires_ms);
         let mut challenge = [0u8; 32];
         challenge.copy_from_slice(digest::digest(&digest::SHA256, text.as_bytes()).as_ref());
         let created = {
@@ -293,8 +321,7 @@ impl Approvals {
         pending.insert(
             nonce,
             Pending {
-                path: path.to_string(),
-                recursive,
+                op,
                 challenge,
                 expires_ms,
                 created,
@@ -312,15 +339,9 @@ impl Approvals {
         })
     }
 
-    /// Checks an approval for deleting `path`; returns the approver's name.
+    /// Checks an approval for exactly `op`; returns the approver's name.
     /// The nonce is spent whatever the outcome.
-    pub fn verify(
-        &self,
-        path: &str,
-        recursive: bool,
-        nonce: &[u8],
-        a: &Assertion,
-    ) -> Result<String, ApproveError> {
+    pub fn verify(&self, op: &Op, nonce: &[u8], a: &Assertion) -> Result<String, ApproveError> {
         let key: [u8; 32] = nonce.try_into().map_err(|_| ApproveError::NoChallenge)?;
         let p = self
             .pending
@@ -331,7 +352,7 @@ impl Approvals {
         if p.expires_ms <= now_ms() {
             return Err(ApproveError::NoChallenge);
         }
-        if p.path != path || p.recursive != recursive {
+        if &p.op != op {
             return Err(ApproveError::Mismatch);
         }
         let ap = self
@@ -480,18 +501,31 @@ mod tests {
 
     const CRED: &[u8] = b"credential-0123456789";
 
+    fn del(path: &str, recursive: bool) -> Op {
+        Op::Delete {
+            path: path.into(),
+            recursive,
+        }
+    }
+
     #[test]
     fn approves_exactly_one_operation() {
         for key in [TestKey::p256(), TestKey::ed()] {
             let ap = Approvals::new(vec![approver("alice", CRED, &key)]);
-            let c = ap.begin("agentid", "/www/a.txt", false).unwrap();
+            let c = ap.begin("agentid", del("/www/a.txt", false)).unwrap();
             assert_eq!(
                 c.allow,
                 vec![("files.example.com".to_string(), CRED.to_vec())]
             );
             let want = digest::digest(
                 &digest::SHA256,
-                intent("agentid", "/www/a.txt", false, &c.nonce, c.expires_unix_ms).as_bytes(),
+                intent(
+                    "agentid",
+                    &del("/www/a.txt", false),
+                    &c.nonce,
+                    c.expires_unix_ms,
+                )
+                .as_bytes(),
             );
             assert_eq!(
                 &c.challenge[..],
@@ -500,11 +534,11 @@ mod tests {
             );
             let a = Ceremony::new(&key, CRED, &c.challenge).assertion();
             assert_eq!(
-                ap.verify("/www/a.txt", false, &c.nonce, &a),
+                ap.verify(&del("/www/a.txt", false), &c.nonce, &a),
                 Ok("alice".into())
             );
             assert_eq!(
-                ap.verify("/www/a.txt", false, &c.nonce, &a),
+                ap.verify(&del("/www/a.txt", false), &c.nonce, &a),
                 Err(ApproveError::NoChallenge),
                 "replay"
             );
@@ -532,47 +566,47 @@ mod tests {
             }),
         ];
         for (name, tweak) in cases {
-            let c = ap.begin("id", "/www/x", false).unwrap();
+            let c = ap.begin("id", del("/www/x", false)).unwrap();
             let mut cer = Ceremony::new(&key, CRED, &c.challenge);
             tweak(&mut cer);
             assert!(
-                ap.verify("/www/x", false, &c.nonce, &cer.assertion())
+                ap.verify(&del("/www/x", false), &c.nonce, &cer.assertion())
                     .is_err(),
                 "{name} accepted"
             );
         }
         // Right credential ID, wrong key; and a tampered signature.
-        let c = ap.begin("id", "/www/x", false).unwrap();
+        let c = ap.begin("id", del("/www/x", false)).unwrap();
         let a = Ceremony::new(&other, CRED, &c.challenge).assertion();
         assert!(matches!(
-            ap.verify("/www/x", false, &c.nonce, &a),
+            ap.verify(&del("/www/x", false), &c.nonce, &a),
             Err(ApproveError::Invalid(_))
         ));
-        let c = ap.begin("id", "/www/x", false).unwrap();
+        let c = ap.begin("id", del("/www/x", false)).unwrap();
         let mut a = Ceremony::new(&key, CRED, &c.challenge).assertion();
         let last = a.signature.len() - 1;
         a.signature[last] ^= 1;
-        assert!(ap.verify("/www/x", false, &c.nonce, &a).is_err());
+        assert!(ap.verify(&del("/www/x", false), &c.nonce, &a).is_err());
         // The approval names the operation: another path or recursion fails,
         // and the nonce is spent by the attempt.
-        let c = ap.begin("id", "/www/x", false).unwrap();
+        let c = ap.begin("id", del("/www/x", false)).unwrap();
         let a = Ceremony::new(&key, CRED, &c.challenge).assertion();
         assert_eq!(
-            ap.verify("/www/y", false, &c.nonce, &a),
+            ap.verify(&del("/www/y", false), &c.nonce, &a),
             Err(ApproveError::Mismatch)
         );
         assert_eq!(
-            ap.verify("/www/x", false, &c.nonce, &a),
+            ap.verify(&del("/www/x", false), &c.nonce, &a),
             Err(ApproveError::NoChallenge)
         );
-        let c = ap.begin("id", "/www/x", false).unwrap();
+        let c = ap.begin("id", del("/www/x", false)).unwrap();
         let a = Ceremony::new(&key, CRED, &c.challenge).assertion();
         assert_eq!(
-            ap.verify("/www/x", true, &c.nonce, &a),
+            ap.verify(&del("/www/x", true), &c.nonce, &a),
             Err(ApproveError::Mismatch)
         );
         // Expired.
-        let c = ap.begin("id", "/www/x", false).unwrap();
+        let c = ap.begin("id", del("/www/x", false)).unwrap();
         ap.pending
             .lock()
             .unwrap()
@@ -580,31 +614,98 @@ mod tests {
             .for_each(|p| p.expires_ms = 0);
         let a = Ceremony::new(&key, CRED, &c.challenge).assertion();
         assert_eq!(
-            ap.verify("/www/x", false, &c.nonce, &a),
+            ap.verify(&del("/www/x", false), &c.nonce, &a),
             Err(ApproveError::NoChallenge)
         );
         assert!(
-            ap.verify("/www/x", false, &[1, 2], &a).is_err(),
+            ap.verify(&del("/www/x", false), &[1, 2], &a).is_err(),
             "short nonce"
         );
         assert_eq!(
-            Approvals::default().begin("id", "/www/x", false),
+            Approvals::default().begin("id", del("/www/x", false)),
             Err(ApproveError::NoApprovers)
         );
+    }
+
+    /// The intent text of each operation, and that an approval binds every
+    /// argument: another operation, target or replace flag is a mismatch.
+    #[test]
+    fn approvals_bind_the_operation_and_its_arguments() {
+        let n = [0u8; 32];
+        let nonce = BASE64URL_NOPAD.encode(&n);
+        assert_eq!(
+            intent("ag", &del("/r/a", true), &n, 5),
+            format!(
+                "fbagent-approve/1\nop=delete\nagent=ag\npath=/r/a\nrecursive=true\nnonce={nonce}\nexpires=5\n"
+            ),
+            "unchanged delete intent"
+        );
+        let ow = Op::Overwrite {
+            path: "/r/a".into(),
+        };
+        assert_eq!(
+            intent("ag", &ow, &n, 5),
+            format!(
+                "fbagent-approve/1\nop=overwrite\nagent=ag\npath=/r/a\nnonce={nonce}\nexpires=5\n"
+            )
+        );
+        let mv = |to: &str, replace| Op::Rename {
+            from: "/r/a".into(),
+            to: to.into(),
+            replace,
+        };
+        assert_eq!(
+            intent("ag", &mv("/r/b", true), &n, 5),
+            format!(
+                "fbagent-approve/1\nop=rename\nagent=ag\nfrom=/r/a\nto=/r/b\nreplace=true\nnonce={nonce}\nexpires=5\n"
+            )
+        );
+
+        let key = TestKey::ed();
+        let ap = Approvals::new(vec![approver("alice", CRED, &key)]);
+        let approved = |op: Op, presented: Op| {
+            let c = ap.begin("ag", op).unwrap();
+            let a = Ceremony::new(&key, CRED, &c.challenge).assertion();
+            ap.verify(&presented, &c.nonce, &a)
+        };
+        assert_eq!(approved(ow.clone(), ow.clone()), Ok("alice".into()));
+        assert_eq!(
+            approved(mv("/r/b", false), mv("/r/b", false)),
+            Ok("alice".into())
+        );
+        for (op, presented, why) in [
+            (ow.clone(), del("/r/a", false), "overwrite used as delete"),
+            (
+                ow.clone(),
+                Op::Overwrite {
+                    path: "/r/b".into(),
+                },
+                "other file",
+            ),
+            (mv("/r/b", false), mv("/r/c", false), "other destination"),
+            (mv("/r/b", false), mv("/r/b", true), "replace added"),
+            (mv("/r/b", true), ow.clone(), "rename used as overwrite"),
+        ] {
+            assert_eq!(
+                approved(op, presented),
+                Err(ApproveError::Mismatch),
+                "{why}"
+            );
+        }
     }
 
     #[test]
     fn pending_challenges_are_bounded() {
         let key = TestKey::p256();
         let ap = Approvals::new(vec![approver("a", CRED, &key)]);
-        let first = ap.begin("id", "/www/x", false).unwrap();
+        let first = ap.begin("id", del("/www/x", false)).unwrap();
         for _ in 0..MAX_PENDING {
-            ap.begin("id", "/www/x", false).unwrap();
+            ap.begin("id", del("/www/x", false)).unwrap();
         }
         assert_eq!(ap.pending.lock().unwrap().len(), MAX_PENDING);
         let a = Ceremony::new(&key, CRED, &first.challenge).assertion();
         assert_eq!(
-            ap.verify("/www/x", false, &first.nonce, &a),
+            ap.verify(&del("/www/x", false), &first.nonce, &a),
             Err(ApproveError::NoChallenge),
             "oldest evicted"
         );

@@ -178,6 +178,8 @@ pub fn policy(p: Option<&ap::Policy>) -> Option<hp::Policy> {
                 chmod: r.chmod,
                 max_file_bytes: r.max_file_bytes,
                 delete: cut(&r.delete),
+                overwrite: cut(&r.overwrite),
+                rename: cut(&r.rename),
             })
             .collect(),
         max_streams: p.max_streams,

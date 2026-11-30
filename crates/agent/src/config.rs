@@ -114,6 +114,27 @@ impl Delete {
     }
 }
 
+/// P5: whether replacing a file (`overwrite`) or renaming (`rename`) on a
+/// root needs a passkey approval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Gate {
+    /// Allowed by mode = "rw" alone (the default).
+    #[default]
+    Allow,
+    /// Each one approved by an approver's passkey (verified here).
+    Passkey,
+}
+
+impl Gate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Gate::Allow => "allow",
+            Gate::Passkey => "passkey",
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSandbox {
@@ -178,6 +199,22 @@ pub struct Root {
     /// P5: delete policy; `passkey` needs mode = "rw" and approvers.
     #[serde(default)]
     pub delete: Delete,
+    /// P5: replacing an existing file (an upload with replace, or a rename
+    /// onto it); `passkey` needs mode = "rw" and approvers.
+    #[serde(default)]
+    pub overwrite: Gate,
+    /// P5: every rename or move; `passkey` needs mode = "rw" and approvers.
+    #[serde(default)]
+    pub rename: Gate,
+}
+
+impl Root {
+    /// Whether any operation on this root needs a passkey approval.
+    pub fn needs_approvers(&self) -> bool {
+        self.delete == Delete::Passkey
+            || self.overwrite == Gate::Passkey
+            || self.rename == Gate::Passkey
+    }
 }
 
 /// Default cap on one uploaded file: 2 GiB.
@@ -278,9 +315,11 @@ impl Config {
             .collect::<Result<Vec<_>, _>>()
             .map_err(ConfigError::Approvers)?;
         let policy = policy(raw.roots, &raw.limits, raw.deny.globs)?;
-        if policy.roots.iter().any(|r| r.delete == Delete::Passkey) && approvers.is_empty() {
+        if policy.roots.iter().any(Root::needs_approvers) && approvers.is_empty() {
             return Err(ConfigError::Approvers(
-                "delete = \"passkey\" needs at least one [[approvers]] entry".into(),
+                "a \"passkey\" setting (delete, overwrite, rename) needs at least one \
+                 [[approvers]] entry"
+                    .into(),
             ));
         }
         if let Some(s) = &raw.ctl.socket
@@ -314,9 +353,9 @@ fn check_root(r: &Root) -> Result<(), ConfigError> {
             r.name
         )));
     }
-    if r.delete == Delete::Passkey && r.mode != Mode::Rw {
+    if r.needs_approvers() && r.mode != Mode::Rw {
         return Err(ConfigError::Roots(format!(
-            "{}: delete = \"passkey\" needs mode = \"rw\"",
+            "{}: a \"passkey\" setting (delete, overwrite, rename) needs mode = \"rw\"",
             r.name
         )));
     }
@@ -488,6 +527,56 @@ mod tests {
         assert!(
             Config::parse(&(doc(&pin, "") + &typo + &approver_toml())).is_err(),
             "bad value"
+        );
+    }
+
+    /// P5: overwrite and rename gates: allow by default, passkey needs a
+    /// writable root and an approver.
+    #[test]
+    fn passkey_overwrite_and_rename_rules() {
+        let pin = NodeKey::generate().unwrap().pin().to_string();
+        let plain =
+            Config::parse(&(doc(&pin, "") + "[[roots]]\nname = \"a\"\npath = \"/a\"\n")).unwrap();
+        assert_eq!(
+            (
+                plain.policy.roots[0].overwrite,
+                plain.policy.roots[0].rename
+            ),
+            (Gate::Allow, Gate::Allow),
+            "allow by default"
+        );
+        for key in ["overwrite", "rename"] {
+            let rw = format!(
+                "[[roots]]\nname = \"a\"\npath = \"/a\"\nmode = \"rw\"\n{key} = \"passkey\"\n"
+            );
+            let c = Config::parse(&(doc(&pin, "") + &rw + &approver_toml())).unwrap();
+            let r = &c.policy.roots[0];
+            assert!(r.needs_approvers(), "{key}");
+            assert_eq!(r.delete, Delete::Never, "{key} leaves delete alone");
+            assert!(
+                matches!(
+                    Config::parse(&(doc(&pin, "") + &rw)),
+                    Err(ConfigError::Approvers(_))
+                ),
+                "{key} without approvers"
+            );
+            let ro = rw.replace("mode = \"rw\"\n", "");
+            assert!(
+                Config::parse(&(doc(&pin, "") + &ro + &approver_toml())).is_err(),
+                "{key} on a read-only root"
+            );
+            let typo = rw.replace("passkey", "never");
+            assert!(
+                Config::parse(&(doc(&pin, "") + &typo + &approver_toml())).is_err(),
+                "{key}: only allow or passkey"
+            );
+        }
+        let both = "[[roots]]\nname = \"a\"\npath = \"/a\"\nmode = \"rw\"\n\
+                    overwrite = \"passkey\"\nrename = \"allow\"\n";
+        let c = Config::parse(&(doc(&pin, "") + both + &approver_toml())).unwrap();
+        assert_eq!(
+            (c.policy.roots[0].overwrite, c.policy.roots[0].rename),
+            (Gate::Passkey, Gate::Allow)
         );
     }
 

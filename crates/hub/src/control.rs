@@ -470,13 +470,13 @@ impl HubApi for ControlService {
         }))
     }
 
-    async fn begin_delete(
+    async fn begin_approval(
         &self,
-        req: Request<fbhub_pb::BeginDeleteFileRequest>,
-    ) -> Result<Response<fbhub_pb::BeginDeleteFileResponse>, Status> {
+        req: Request<fbhub_pb::BeginApprovalFileRequest>,
+    ) -> Result<Response<fbhub_pb::ApprovalChallenge>, Status> {
         let c = Caller::of(&req);
         self.files
-            .begin_delete(&c, req.into_inner())
+            .begin_approval(&c, req.into_inner())
             .await
             .map(Response::new)
     }

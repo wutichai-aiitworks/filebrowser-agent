@@ -47,6 +47,8 @@ fn policy(root: &Path) -> Policy {
             chmod: false,
             max_file_bytes: filebrowser_agent::config::DEFAULT_MAX_FILE_BYTES,
             delete: Default::default(),
+            overwrite: Default::default(),
+            rename: Default::default(),
         }],
         limits: Limits::default(),
         deny_globs: vec!["**/.ssh".into(), "**/.ssh/**".into(), "**/*.pem".into()],
@@ -315,6 +317,8 @@ fn dangerous_and_self_exporting_roots_are_refused() {
             chmod: false,
             max_file_bytes: filebrowser_agent::config::DEFAULT_MAX_FILE_BYTES,
             delete: Default::default(),
+            overwrite: Default::default(),
+            rename: Default::default(),
         }],
         ..Policy::default()
     };

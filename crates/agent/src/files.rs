@@ -169,6 +169,8 @@ pub(crate) struct Root {
     pub(crate) chmod: bool,
     pub(crate) max_file_bytes: u64,
     pub(crate) delete: crate::config::Delete,
+    pub(crate) overwrite: crate::config::Gate,
+    pub(crate) rename: crate::config::Gate,
     pub(crate) dir: Dir,
 }
 
@@ -287,6 +289,8 @@ impl Files {
                 chmod: r.chmod,
                 max_file_bytes: r.max_file_bytes,
                 delete: r.delete,
+                overwrite: r.overwrite,
+                rename: r.rename,
                 dir,
             });
         }
@@ -306,6 +310,8 @@ impl Files {
                     chmod: r.chmod,
                     max_file_bytes: r.max_file_bytes,
                     delete: r.delete.as_str().to_string(),
+                    overwrite: r.overwrite.as_str().to_string(),
+                    rename: r.rename.as_str().to_string(),
                 })
                 .collect(),
             max_streams: self.limits.max_streams,
@@ -317,7 +323,7 @@ impl Files {
         }
     }
 
-    /// P5: the passkey approvers for deletes.
+    /// P5: the passkey approvers (delete, and gated overwrite and rename).
     pub fn set_approvals(&mut self, a: crate::approve::Approvals) {
         self.approvals = a;
     }

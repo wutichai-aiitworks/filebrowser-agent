@@ -560,10 +560,10 @@ impl apb::agent_server::Agent for Liar {
         Err(Status::unimplemented("no"))
     }
 
-    async fn begin_delete(
+    async fn begin_approval(
         &self,
-        _: Request<apb::BeginDeleteRequest>,
-    ) -> Result<Response<apb::BeginDeleteResponse>, Status> {
+        _: Request<apb::BeginApprovalRequest>,
+    ) -> Result<Response<apb::ApprovalChallenge>, Status> {
         Err(Status::unimplemented("no"))
     }
 

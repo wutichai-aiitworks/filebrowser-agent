@@ -3,7 +3,7 @@
 // Spoken only over fbhub's Unix socket, by filebrowser (and the `fbhub`
 // CLI). It is never exposed on a network. fbhub checks the caller's uid
 // against `control.allow_uids` on every connection, and the socket lives in
-// an owner-only directory. File operations (P2: read-only; P3: write, no delete in v1) are
+// an owner-only directory. File operations (P2: read-only; P3: write; P5: passkey-approved delete) are
 // forwarded to exactly one agent.
 syntax = "proto3";
 
@@ -62,7 +62,7 @@ service Hub {
   rpc Open(OpenFileRequest) returns (stream OpenChunk);
 
   // --- P3: writes, forwarded to one agent; only on "rw" roots -------------
-  // No delete exists in v1. fbhub re-checks the agent's reported policy
+  // Delete is P5 (below). fbhub re-checks the agent's reported policy
   // (read-only roots, chmod, max_file_bytes) before forwarding; the agent
   // enforces its own policy regardless. Refusals add ALREADY_EXISTS and
   // OUT_OF_RANGE (too large).
@@ -84,8 +84,12 @@ service Hub {
   // reconnected with the new one. UNAVAILABLE if the agent is offline.
   rpc RotateKey(RotateKeyRequest) returns (RotateKeyResponse);
 
-  // --- P5: passkey-approved delete, forwarded; the AGENT verifies ---------
-  rpc BeginDelete(BeginDeleteFileRequest) returns (BeginDeleteFileResponse);
+  // --- P5: passkey approvals, forwarded; the AGENT verifies -------------
+  // BeginApproval: the agent's one-time challenge for one delete,
+  // overwrite or rename its policy gates (RootInfo delete / overwrite /
+  // rename = "passkey"). The assertion then goes with Delete, Put's header
+  // or Rename; without one, a gated overwrite or rename is refused.
+  rpc BeginApproval(BeginApprovalFileRequest) returns (ApprovalChallenge);
   rpc Delete(DeleteFileRequest) returns (DeleteFileResponse);
 
   // --- P5: fbhub's own key ---------------------------------------------
@@ -147,6 +151,9 @@ message RootInfo {
   bool chmod = 4;
   uint64 max_file_bytes = 5;
   string delete = 6;
+  // "allow" or "passkey" (P5).
+  string overwrite = 7;
+  string rename = 8;
 }
 
 message ListAgentsResponse {
@@ -308,6 +315,9 @@ message PutFileHeader {
   // 0 means the root's max_file_bytes.
   uint64 limit = 4;
   int64 mtime_unix_ms = 5;
+  // P5: approval to replace an existing file (BeginApproval overwrite).
+  bytes nonce = 6;
+  Approval approval = 7;
 }
 
 message PutFileTrailer {
@@ -328,6 +338,9 @@ message RenameFileRequest {
   string from = 2;
   string to = 3;
   bool replace = 4;
+  // P5: approval for exactly this rename (BeginApproval rename).
+  bytes nonce = 5;
+  Approval approval = 6;
 }
 
 message ChmodFileRequest {
@@ -350,10 +363,28 @@ message RotateKeyResponse {
   bool completed = 3;
 }
 
-message BeginDeleteFileRequest {
+message DeleteOp {
+  string path = 1;
+  bool recursive = 2;
+}
+
+message OverwriteOp {
+  string path = 1;
+}
+
+message RenameOp {
+  string from = 1;
+  string to = 2;
+  bool replace = 3;
+}
+
+message BeginApprovalFileRequest {
   string agent_id = 1;
-  string path = 2;
-  bool recursive = 3;
+  oneof op {
+    DeleteOp delete = 2;
+    OverwriteOp overwrite = 3;
+    RenameOp rename = 4;
+  }
 }
 
 message AllowedCredential {
@@ -361,7 +392,7 @@ message AllowedCredential {
   bytes credential_id = 2;
 }
 
-message BeginDeleteFileResponse {
+message ApprovalChallenge {
   bytes nonce = 1;
   bytes challenge = 2;
   int64 expires_unix_ms = 3;

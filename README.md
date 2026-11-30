@@ -19,7 +19,7 @@ Everything in this repo is **Rust**. Design and threat model:
 filebrowser is Go, so it doesn't link Rust code. It talks to fbhub through
 a client generated from [`proto/hub/v1/hub.proto`](proto/hub/v1/hub.proto).
 
-**Status: P5 (passkey-approved delete and the remaining hardening).** P0 delivered identity, mutual
+**Status: P5 (passkey-approved delete, overwrite and rename, and the remaining hardening).** P0 delivered identity, mutual
 pinning, the reverse gRPC session, Hello, Heartbeat with liveness
 enforcement and the control API (`Status`, `ListAgents`, `Disconnect`). P1
 added one-time enrollment tokens, the pending → approve → revoke lifecycle
@@ -27,7 +27,8 @@ and the persistent registry. P2 adds `Stat`, `Lstat`, `RealPath`, `ReadDir`
 and `Open` over a root-owned local policy (`[[roots]]`, `[limits]`,
 `[deny]`), forwarded by fbhub to exactly one agent. P3 adds `Put`,
 `CreateExcl`, `MkdirAll`, `Rename` and opt-in `Chmod` on roots marked
-`mode = "rw"`; there is no delete RPC in v1. P4 adds Landlock, hardened
+`mode = "rw"` (P3 has no delete; P5 adds passkey-approved delete and
+optional passkey gates on overwrite and rename). P4 adds Landlock, hardened
 systemd units with an exposure gate, a per-IP handshake limit, crash-safe
 key rotation and signed release packages.
 
@@ -138,8 +139,8 @@ out-of-order and oversized chunks.
 
 ## Writes (P3)
 
-Only roots the local policy marks `mode = "rw"` accept writes, and there is
-no delete RPC at all.
+Only roots the local policy marks `mode = "rw"` accept writes. Delete, and
+the optional passkey gates on overwrite and rename, are P5 (below).
 
 - **Parent handle, single name.** Every write resolves the parent
   directory inside the root (same resolver and deny checks as reads), opens
@@ -201,18 +202,29 @@ a live parent-swap race; none may leave a trace inside or outside the root.
   units and example configs, never overwrites an edited file, and starts
   nothing.
 
-## Passkey-approved delete (P5)
+## Passkey approvals: delete, overwrite, rename (P5)
 
-Delete exists only on roots with `delete = "passkey"`, and every delete
-must be approved by a person whose passkey public key root listed in
-agent.toml (`[[approvers]]`). The **agent** verifies the approval, so a
-compromised filebrowser or fbhub can ask for a delete but never approve
-one.
+Three per-root settings gate destructive operations behind a passkey:
 
-- `BeginDelete` returns a single-use nonce (2 min) and the WebAuthn
-  challenge `SHA-256(intent)`; the intent names the agent, operation, path,
-  recursion, nonce and expiry, so one signature approves exactly one delete.
-- `Delete` spends the nonce, then checks the credential is a listed
+| Setting | Values | Gated |
+|---|---|---|
+| `delete` | `"never"` (default), `"passkey"` | every delete |
+| `overwrite` | `"allow"` (default), `"passkey"` | replacing an existing file: `Put` with `replace`, or `Rename` with `replace` onto a file |
+| `rename` | `"allow"` (default), `"passkey"` | every `Rename` (rename or move) |
+
+Each gated operation must be approved by a person whose passkey public key
+root listed in agent.toml (`[[approvers]]`). The **agent** verifies the
+approval, so a compromised filebrowser or fbhub can ask for one but never
+approve it.
+
+- `BeginApproval` (a delete, overwrite or rename op) returns a single-use
+  nonce (2 min) and the WebAuthn challenge `SHA-256(intent)`; the intent
+  names the agent, the operation and every argument (path and recursion;
+  path; from, to and replace), the nonce and the expiry, so one signature
+  approves exactly one operation. It refuses to issue a challenge for an
+  operation the root forbids or doesn't gate.
+- `Delete`, `Put`'s header and `Rename` carry the nonce and assertion. The
+  agent spends the nonce, then checks the credential is a listed
   approver, `clientDataJSON` (type, challenge, an allowed origin, not
   cross-origin), the authenticator data (RP ID hash; user present and user
   verified), and the ES256/Ed25519 signature over
@@ -220,6 +232,13 @@ one.
 - A recursive delete walks the tree first (links not followed) and is
   refused, removing nothing, if anything inside is denied or is the agent's
   own key or config. Links are removed as links.
+- **No clobber without approval.** On an `overwrite = "passkey"` root an
+  unapproved `replace` is treated as no-replace: `PERMISSION_DENIED` if the
+  file exists, and the final `RENAME_NOREPLACE` refuses a file that appears
+  during the upload, so a race can't turn into an unapproved overwrite.
+- An overwrite approval names the target, not the new content: the
+  approver allows replacing that file once. A rename onto an existing file
+  is an overwrite too, so it needs an approval when either gate is on.
 - The audit line names the approver.
 
 ## fbhub key rotation (P5)
