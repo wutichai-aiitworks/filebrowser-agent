@@ -23,6 +23,7 @@ const TTL: Duration = Duration::from_secs(60);
 
 async fn start(allow: &str) -> (Arc<Hub>, String) {
     let hub = Hub::new(HubConfig {
+        rotation_keys: vec![],
         key: NodeKey::generate().unwrap(),
         registry: Arc::new(Registry::memory()),
         allow: vec![allow.parse::<IpNet>().unwrap()],
@@ -56,6 +57,7 @@ async fn enroll_with(token: &EnrollToken, k: &NodeKey) -> Result<(), AgentError>
     tokio::time::timeout(WAIT, a.enroll(&CancellationToken::new()))
         .await
         .expect("enrollment did not finish")
+        .map(|_| ())
 }
 
 fn refused(r: Result<(), AgentError>, want: &str) {

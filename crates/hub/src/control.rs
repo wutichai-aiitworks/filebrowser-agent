@@ -48,8 +48,13 @@ pub const ROTATE_WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct ControlConfig {
     pub socket: PathBuf,
-    /// Uids allowed to connect (filebrowser's, and root's for the CLI).
+    /// Uids allowed to connect (filebrowser's): status, listings, file ops.
     pub allow_uids: Vec<u32>,
+    /// B3: uids that may also change the fleet (issue a token, approve,
+    /// revoke, rotate an agent's or fbhub's key). Default `[0]`: root via
+    /// the `fbhub` CLI. filebrowser's uid belongs here only if its UI
+    /// should do those, accepting that a compromised filebrowser could.
+    pub admin_uids: Vec<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -109,12 +114,7 @@ pub fn bind(cfg: ControlConfig) -> Result<ControlListener, ControlError> {
 impl ControlListener {
     /// Serves the control API until `cancel`, then removes the socket.
     pub async fn serve(self, hub: Arc<Hub>, cancel: CancellationToken) {
-        let svc = HubServer::new(ControlService {
-            files: files::Files::new(hub.clone()),
-            hub,
-        })
-        .max_decoding_message_size(MAX_MSG_BYTES)
-        .max_encoding_message_size(MAX_MSG_BYTES);
+        let files = files::Files::new(hub.clone());
         loop {
             let stream = tokio::select! {
                 () = cancel.cancelled() => break,
@@ -127,8 +127,13 @@ impl ControlListener {
                     }
                 },
             };
-            match stream.peer_cred() {
-                Ok(c) if self.cfg.allow_uids.contains(&c.uid()) => {}
+            let uid = match stream.peer_cred() {
+                Ok(c)
+                    if self.cfg.allow_uids.contains(&c.uid())
+                        || self.cfg.admin_uids.contains(&c.uid()) =>
+                {
+                    c.uid()
+                }
                 Ok(c) => {
                     tracing::warn!(uid = c.uid(), "control connection refused: uid not allowed");
                     continue;
@@ -137,8 +142,16 @@ impl ControlListener {
                     tracing::warn!(error = %e, "control connection refused: no peer credentials");
                     continue;
                 }
-            }
-            let (svc, cancel) = (svc.clone(), cancel.clone());
+            };
+            let svc = HubServer::new(ControlService {
+                files: files.clone(),
+                hub: hub.clone(),
+                uid,
+                admin: self.cfg.admin_uids.contains(&uid),
+            })
+            .max_decoding_message_size(MAX_MSG_BYTES)
+            .max_encoding_message_size(MAX_MSG_BYTES);
+            let cancel = cancel.clone();
             tokio::spawn(async move {
                 let mut http2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
                 http2
@@ -176,6 +189,27 @@ pub async fn connect(socket: &Path) -> Result<HubClient<H2Channel>, ControlError
 struct ControlService {
     hub: Arc<Hub>,
     files: files::Files,
+    /// The peer's uid (kernel-checked).
+    uid: u32,
+    /// B3: whether it is in `admin_uids`.
+    admin: bool,
+}
+
+impl ControlService {
+    /// B3: refuses a fleet-changing RPC to a non-admin peer; logs every
+    /// attempt with the peer uid and filebrowser's caller metadata.
+    fn admin<T>(&self, rpc: &'static str, req: &Request<T>) -> Result<(), Status> {
+        let c = Caller::of(req);
+        if self.admin {
+            tracing::warn!(target: "hub-admin", uid = self.uid, rpc, user = %c.user, req = %c.req, "admin request");
+            return Ok(());
+        }
+        tracing::warn!(target: "hub-admin", uid = self.uid, rpc, user = %c.user, req = %c.req, "refused: not an admin uid");
+        Err(Status::permission_denied(format!(
+            "{rpc} needs an fbhub admin: run it with the fbhub CLI as root \
+             (or list this uid in control.admin_uids)"
+        )))
+    }
 }
 
 /// Maps hub errors to gRPC codes filebrowser can act on.
@@ -193,7 +227,8 @@ fn status(e: HubError) -> Status {
             RegistryError::NotPending(..)
             | RegistryError::AlreadyRevoked(_)
             | RegistryError::NotActive(..)
-            | RegistryError::WrongPin(_) => Status::failed_precondition(e.to_string()),
+            | RegistryError::WrongPin(_)
+            | RegistryError::Conflict(_) => Status::failed_precondition(e.to_string()),
             RegistryError::KeyInUse => Status::already_exists(e.to_string()),
             _ => {
                 tracing::error!(error = %e, "registry failure");
@@ -217,10 +252,17 @@ fn pb_state(s: AgentState) -> i32 {
 
 impl ControlService {
     fn enrollment(&self, a: AgentRecord) -> Enrollment {
+        // B3: a pending agent's pin is what an admin compares to approve
+        // it; only admins see it (an approval needs the paste otherwise).
+        let pin = if a.state == AgentState::Pending && !self.admin {
+            String::new()
+        } else {
+            a.pin
+        };
         Enrollment {
             connected: self.hub.session(&a.agent_id).is_some(),
             agent_id: a.agent_id,
-            pin: a.pin,
+            pin,
             name: a.name,
             state: pb_state(a.state),
             expected_host: a.expected_host,
@@ -296,6 +338,7 @@ impl HubApi for ControlService {
         &self,
         req: Request<IssueTokenRequest>,
     ) -> Result<Response<IssueTokenResponse>, Status> {
+        self.admin("IssueToken", &req)?;
         let r = req.into_inner();
         let ttl = match r.ttl_secs {
             0 => MAX_TOKEN_TTL,
@@ -354,6 +397,7 @@ impl HubApi for ControlService {
         &self,
         req: Request<ApproveRequest>,
     ) -> Result<Response<ApproveResponse>, Status> {
+        self.admin("Approve", &req)?;
         let r = req.into_inner();
         let pin = Pin::parse(r.pin.trim())
             .map_err(|_| Status::invalid_argument("pin must be a sha256:… fingerprint"))?;
@@ -367,6 +411,7 @@ impl HubApi for ControlService {
         &self,
         req: Request<RevokeRequest>,
     ) -> Result<Response<RevokeResponse>, Status> {
+        self.admin("Revoke", &req)?;
         let (rec, was_connected) = self
             .hub
             .revoke(&req.get_ref().agent_id)
@@ -435,6 +480,7 @@ impl HubApi for ControlService {
         &self,
         req: Request<RotateKeyRequest>,
     ) -> Result<Response<RotateKeyResponse>, Status> {
+        self.admin("RotateKey", &req)?;
         let id = req.into_inner().agent_id;
         let (pin, completed) = self.hub.rotate(&id, ROTATE_WAIT).await.map_err(status)?;
         tracing::warn!(agent = %id, new_agent = %pin.agent_id(), completed, "key rotation requested over control API");
@@ -447,13 +493,21 @@ impl HubApi for ControlService {
 
     async fn begin_hub_rotation(
         &self,
-        _: Request<fbhub_pb::BeginHubRotationRequest>,
+        req: Request<fbhub_pb::BeginHubRotationRequest>,
     ) -> Result<Response<fbhub_pb::HubRotationResponse>, Status> {
-        let next = self.hub.begin_hub_rotation().await.map_err(status)?;
+        self.admin("BeginHubRotation", &req)?;
+        let r = req.into_inner();
+        let auth = (!r.signature.is_empty()).then_some(fbagent_core::hubkey::Authorization {
+            authorizer: r.authorizer,
+            signature: r.signature,
+        });
+        let (next, authorized) = self.hub.begin_hub_rotation(auth).await.map_err(status)?;
         Ok(Response::new(fbhub_pb::HubRotationResponse {
             hub_pin: self.hub.pin().to_string(),
             next_hub_pin: next.to_string(),
             unacked_agents: self.unacked(),
+            statement: fbagent_core::hubkey::statement(&next),
+            authorized,
         }))
     }
 
@@ -461,12 +515,15 @@ impl HubApi for ControlService {
         &self,
         req: Request<fbhub_pb::FinishHubRotationRequest>,
     ) -> Result<Response<fbhub_pb::HubRotationResponse>, Status> {
+        self.admin("FinishHubRotation", &req)?;
         let force = req.into_inner().force;
         let (pin, behind) = self.hub.finish_hub_rotation(force).await.map_err(status)?;
         Ok(Response::new(fbhub_pb::HubRotationResponse {
             hub_pin: pin.to_string(),
             next_hub_pin: String::new(),
             unacked_agents: behind,
+            statement: String::new(),
+            authorized: true,
         }))
     }
 

@@ -77,6 +77,9 @@ pub struct HubConfig {
     /// Where `key` is stored. With it, a hub key rotation (P5) persists the
     /// next key beside it (`<key>.next`) and survives restarts.
     pub key_path: Option<std::path::PathBuf>,
+    /// B5: offline keys whose signature authorizes a new hub key; sent to
+    /// agents at enrollment. None: hub key rotation can't be authorized.
+    pub rotation_keys: Vec<Pin>,
 }
 
 /// Where a pending next hub key is kept.
@@ -225,6 +228,10 @@ pub struct Hub {
     per_ip: RateLimit,
     live: Mutex<HashMap<String, Arc<Session>>>,
     shutdown: CancellationToken,
+    /// B5: offline keys that may authorize a new hub key.
+    rotation_keys: Vec<Pin>,
+    /// Serializes hub key rotation begin/finish.
+    rotating: tokio::sync::Mutex<()>,
 }
 
 impl Hub {
@@ -255,6 +262,8 @@ impl Hub {
             per_ip: RateLimit::new(cfg.per_ip_per_min),
             live: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
+            rotation_keys: cfg.rotation_keys,
+            rotating: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -453,11 +462,13 @@ impl Hub {
                 accepted: true,
                 agent_id: id.clone(),
                 reason: String::new(),
+                rotation_keys: self.rotation_keys.iter().map(ToString::to_string).collect(),
             },
             Err(why) => EnrollResultRequest {
                 accepted: false,
                 agent_id: id.clone(),
                 reason: why.to_string(),
+                rotation_keys: Vec::new(),
             },
         };
         let told = tokio::time::timeout(RPC_TIMEOUT, client.enroll_result(result)).await;
@@ -501,6 +512,9 @@ impl Hub {
             tracing::warn!(agent = %s.agent_id, "agent reconnected; closing previous session");
             old.close();
         }
+        // B7: a key rotation this session completed retired the agent's old
+        // key; its old session (another ID) must not live on.
+        self.close_inactive();
         tracing::info!(
             agent = %s.agent_id, remote = %s.remote, version = %s.hello.agent_version,
             host = %s.hello.hostname, "agent connected"
@@ -568,6 +582,22 @@ impl Hub {
         self.session(agent_id).inspect(|s| s.close()).is_some()
     }
 
+    /// B7: closes every live session whose key is no longer active (a
+    /// revoked agent, or a key a rotation retired). Returns how many.
+    pub fn close_inactive(&self) -> usize {
+        let stale: Vec<Arc<Session>> = self
+            .lock()
+            .values()
+            .filter(|s| !self.registry.is_active(&s.pin))
+            .cloned()
+            .collect();
+        for s in &stale {
+            tracing::warn!(agent = %s.agent_id, "closing a session whose key is no longer active");
+            s.close();
+        }
+        stale.len()
+    }
+
     /// The listener address agents dial, once `serve` is running.
     pub fn advertised(&self) -> Option<SocketAddr> {
         *self
@@ -605,6 +635,7 @@ impl Hub {
         let rec = self.registry.revoke(agent_id)?;
         tracing::warn!(agent = %agent_id, name = %rec.name, "agent revoked");
         let Some(s) = self.session(agent_id) else {
+            self.close_inactive();
             return Ok((rec, false));
         };
         let mut c = s.client();
@@ -616,6 +647,8 @@ impl Hub {
             Err(_) => tracing::warn!(agent = %agent_id, "revoke not acknowledged in time"),
         }
         s.close();
+        // B7: and any session under the record's other keys.
+        self.close_inactive();
         Ok((rec, true))
     }
 
@@ -680,12 +713,19 @@ impl Hub {
         }
     }
 
-    /// P5: tells one agent about a hub key; records its acknowledgement.
+    /// P5: tells one agent about a hub key, with its authorization (B5);
+    /// records its acknowledgement.
     async fn announce(&self, s: &Session, pin: &Pin, exclusive: bool) -> bool {
+        let Some(auth) = self.registry.hub_authorization(pin) else {
+            tracing::warn!(agent = %s.agent_id, pin = %pin, "hub key not announced: not authorized");
+            return false;
+        };
         let mut c = s.client();
         let req = TrustHubKeyRequest {
             pin: pin.to_string(),
             exclusive,
+            authorizer: auth.authorizer,
+            signature: auth.signature,
         };
         let ok = matches!(
             tokio::time::timeout(RPC_TIMEOUT, c.trust_hub_key(req)).await,
@@ -707,10 +747,17 @@ impl Hub {
     }
 
     /// P5: starts rotating fbhub's own key (or returns the one in
-    /// progress). The next key is stored beside the current one and
-    /// announced to every connected agent (and to the rest as they
-    /// connect); fbhub keeps serving the current key until the finish.
-    pub async fn begin_hub_rotation(self: &Arc<Self>) -> Result<Pin, HubError> {
+    /// progress). The next key is stored beside the current one. B5: once
+    /// `auth` (a rotation key's signature over
+    /// [`fbagent_core::hubkey::statement`]) is given and checks out against
+    /// `rotation_keys`, it is announced to every connected agent (and to
+    /// the rest as they connect); fbhub keeps serving the current key until
+    /// the finish. Returns the next pin and whether it is authorized.
+    pub async fn begin_hub_rotation(
+        self: &Arc<Self>,
+        auth: Option<fbagent_core::hubkey::Authorization>,
+    ) -> Result<(Pin, bool), HubError> {
+        let _one = self.rotating.lock().await;
         let next = {
             let mut g = self.next.lock().unwrap_or_else(PoisonError::into_inner);
             if g.is_none() {
@@ -726,11 +773,22 @@ impl Hub {
         }
         .ok_or_else(|| HubError::Rotation("no next key".into()))?;
         self.registry.hub_rotation_begin(&next)?;
-        tracing::warn!(next = %next, "hub key rotation started");
-        for s in self.sessions() {
-            self.announce(&s, &next, false).await;
+        if let Some(a) = auth {
+            let by = a
+                .verify(&next, &self.rotation_keys)
+                .map_err(|e| HubError::Rotation(format!("authorization refused: {e}")))?;
+            self.registry.hub_rotation_authorize(&next, &a)?;
+            tracing::warn!(next = %next, authorized_by = %by, "hub key rotation authorized");
         }
-        Ok(next)
+        let authorized = self.registry.hub_authorization(&next).is_some();
+        if authorized {
+            for s in self.sessions() {
+                self.announce(&s, &next, false).await;
+            }
+        } else {
+            tracing::warn!(next = %next, "hub key rotation started; waiting for a rotation key's authorization");
+        }
+        Ok((next, authorized))
     }
 
     /// P5: switches fbhub to its next key. Connected agents are told it is
@@ -742,9 +800,22 @@ impl Hub {
         self: &Arc<Self>,
         force: bool,
     ) -> Result<(Pin, Vec<String>), HubError> {
-        if self.registry.hub_keys().next_pin.is_none() {
+        let _one = self.rotating.lock().await;
+        let Some(next_pin) = self
+            .registry
+            .hub_keys()
+            .next_pin
+            .and_then(|p| Pin::parse(&p).ok())
+        else {
             return Err(HubError::Rotation(
                 "no hub key rotation is in progress".into(),
+            ));
+        };
+        if self.registry.hub_authorization(&next_pin).is_none() {
+            return Err(HubError::Rotation(
+                "the next hub key is not authorized yet: sign it with a rotation key \
+                 (fbhub rotate-hub begin --rotation-key PATH)"
+                    .into(),
             ));
         }
         let behind: Vec<String> = self
@@ -768,22 +839,27 @@ impl Hub {
             .take()
             .ok_or_else(|| HubError::Rotation("the next hub key is missing".into()))?;
         let new = key.pin();
-        let mut told = Vec::new();
-        for s in self.sessions() {
-            if self.announce(&s, &new, true).await {
-                told.push(s.agent_id.clone());
-            }
-        }
+        // Switch first (key file, registry, acceptor), then tell agents: a
+        // failure leaves the hub consistent, and agents are never told a
+        // key is exclusive before the hub serves it.
         if let Some(kp) = &self.key_path {
-            std::fs::rename(next_hub_key_path(kp), kp)?;
+            let np = next_hub_key_path(kp);
+            if NodeKey::load_file(&np).map(|k| k.pin()).ok() != Some(new.clone()) {
+                *self.next.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
+                return Err(HubError::Rotation("the next hub key file changed".into()));
+            }
+            std::fs::rename(np, kp)?;
             if let Some(dir) = kp.parent().filter(|p| !p.as_os_str().is_empty()) {
                 let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
             }
         }
         let old = self.pin();
-        self.registry.hub_rotation_finish(Some(&old), &told)?;
+        self.registry.hub_rotation_finish(Some(&old), &[])?;
         let acceptor = acceptor_for(&self.registry, &key)?;
         *self.tls.write().unwrap_or_else(PoisonError::into_inner) = (acceptor, new.clone());
+        for s in self.sessions() {
+            self.announce(&s, &new, true).await;
+        }
         tracing::warn!(old = %old, new = %new, left_behind = behind.len(), "hub key rotation finished");
         for s in self.sessions() {
             s.close();
@@ -893,6 +969,7 @@ mod tests {
 
     fn hub(allow: &[&str]) -> Result<Arc<Hub>, HubError> {
         Hub::new(HubConfig {
+            rotation_keys: vec![],
             key: NodeKey::generate().unwrap(),
             registry: Arc::new(Registry::memory()),
             allow: allow.iter().map(|s| s.parse().unwrap()).collect(),

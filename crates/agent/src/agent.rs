@@ -98,6 +98,8 @@ pub struct Agent {
         rustls::pki_types::PrivateKeyDer<'static>,
     )>,
     hub_pin: Pin,
+    /// B5: offline keys that may authorize a new hub key.
+    rotation_keys: Vec<Pin>,
     /// Where the key lives (P4 rotation reloads it from here).
     key_path: Option<std::path::PathBuf>,
     version: String,
@@ -126,6 +128,7 @@ impl Agent {
             ident: std::sync::Mutex::new((tls, key.pin().agent_id())),
             creds,
             hub_pin,
+            rotation_keys: Vec::new(),
             key_path: None,
             version,
             enroll: None,
@@ -157,6 +160,20 @@ impl Agent {
         }
     }
 
+    /// B5: the rotation keys that may authorize a new hub key (agent.toml
+    /// `[hub] rotation_keys`; none: hub key rotation is refused).
+    #[must_use]
+    pub fn with_rotation_keys(mut self, keys: Vec<Pin>) -> Self {
+        self.rotation_keys = keys;
+        self
+    }
+
+    /// Whether the hub keys trusted now differ from the agent.toml pin
+    /// (after a hub key rotation): shown by `status` (B5).
+    pub fn hub_pins_differ_from_config(&self) -> bool {
+        self.trusted_hub_pins() != [self.hub_pin.clone()]
+    }
+
     /// Serves `files` on every session (no roots by default).
     #[must_use]
     pub fn with_files(mut self, files: Arc<Files>) -> Self {
@@ -184,6 +201,7 @@ impl Agent {
             ident: std::sync::Mutex::new((tls, key.pin().agent_id())),
             creds,
             hub_pin: token.hub_pin.clone(),
+            rotation_keys: Vec::new(),
             key_path: None,
             version,
             enroll: Some(token),
@@ -294,7 +312,8 @@ impl Agent {
     /// One enrollment attempt (no retries: the token is single use). On
     /// success the agent is recorded as **pending** and waits for an admin
     /// to approve it after comparing fingerprints.
-    pub async fn enroll(&self, cancel: &CancellationToken) -> Result<(), AgentError> {
+    /// Returns the hub's rotation keys (B5) for agent.toml.
+    pub async fn enroll(&self, cancel: &CancellationToken) -> Result<Vec<Pin>, AgentError> {
         if self.enroll.is_none() {
             return Err(AgentError::Refused("not configured to enroll".into()));
         }
@@ -306,8 +325,18 @@ impl Agent {
             Ended::Event(Event::EnrollResult {
                 accepted: true,
                 agent_id,
+                rotation_keys,
                 ..
-            }) if agent_id == self.id() => Ok(()),
+            }) if agent_id == self.id() => {
+                if rotation_keys.len() > fbagent_core::hubkey::MAX_ROTATION_KEYS {
+                    return Err(AgentError::Refused("too many rotation keys".into()));
+                }
+                rotation_keys
+                    .iter()
+                    .map(|p| Pin::parse(p))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AgentError::Refused("malformed rotation key".into()))
+            }
             Ended::Event(Event::EnrollResult {
                 accepted: true,
                 agent_id,
@@ -381,7 +410,8 @@ impl Agent {
         if let Some(p) = &self.key_path {
             svc = svc
                 .with_key_path(p.clone())
-                .with_hub_pin(self.hub_pin.clone());
+                .with_hub_pin(self.hub_pin.clone())
+                .with_rotation_keys(self.rotation_keys.clone());
         }
         if let Some(token) = &self.enroll {
             svc = svc.enrolling(token.clone());

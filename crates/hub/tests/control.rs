@@ -41,6 +41,7 @@ fn sock_dir() -> (tempfile::TempDir, PathBuf, u32) {
 fn hub(agents: &[Pin]) -> Arc<Hub> {
     let enrolled = agents.to_vec();
     Hub::new(HubConfig {
+        rotation_keys: vec![],
         key: NodeKey::generate().unwrap(),
         registry: common::registry(&enrolled),
         allow: vec!["127.0.0.0/8".parse().unwrap()],
@@ -65,6 +66,7 @@ async fn status_list_and_disconnect() {
     let ctl = control::bind(ControlConfig {
         socket: sock.clone(),
         allow_uids: vec![uid],
+        admin_uids: vec![uid],
     })
     .unwrap();
     let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
@@ -135,6 +137,7 @@ async fn refuses_uid_not_allowed() {
     let ctl = control::bind(ControlConfig {
         socket: sock.clone(),
         allow_uids: vec![uid.wrapping_add(1)],
+        admin_uids: vec![uid.wrapping_add(1)],
     })
     .unwrap();
     let cancel = CancellationToken::new();
@@ -155,13 +158,15 @@ async fn bind_refusals() {
     let cfg = |socket: PathBuf, uid| ControlConfig {
         socket,
         allow_uids: vec![uid],
+        admin_uids: vec![uid],
     };
     let (dir, sock, uid) = sock_dir();
 
     assert!(matches!(
         control::bind(ControlConfig {
             socket: sock.clone(),
-            allow_uids: vec![]
+            allow_uids: vec![],
+            admin_uids: vec![],
         }),
         Err(ControlError::NoUids)
     ));
@@ -215,6 +220,7 @@ async fn enrollment_over_the_control_api() {
     let ctl = control::bind(ControlConfig {
         socket: sock.clone(),
         allow_uids: vec![uid],
+        admin_uids: vec![uid],
     })
     .unwrap();
     let cancel = CancellationToken::new();
@@ -402,6 +408,7 @@ async fn file_access_over_the_control_api() {
     let ctl = control::bind(ControlConfig {
         socket: sock.clone(),
         allow_uids: vec![uid],
+        admin_uids: vec![uid],
     })
     .unwrap();
     let cancel = CancellationToken::new();
@@ -566,6 +573,7 @@ async fn writes_over_the_control_api() {
     let ctl = control::bind(ControlConfig {
         socket: sock.clone(),
         allow_uids: vec![uid],
+        admin_uids: vec![uid],
     })
     .unwrap();
     let cancel = CancellationToken::new();
@@ -815,6 +823,7 @@ async fn passkey_approvals_over_the_control_api() {
     let ctl = control::bind(ControlConfig {
         socket: sock.clone(),
         allow_uids: vec![uid],
+        admin_uids: vec![uid],
     })
     .unwrap();
     let cancel = CancellationToken::new();
@@ -1082,4 +1091,126 @@ async fn passkey_approvals_over_the_control_api() {
         ("passkey", "passkey")
     );
     cancel.cancel();
+}
+
+/// B3: a peer uid that may connect but isn't in admin_uids (filebrowser by
+/// default) can read and use files, but can't change the fleet, and never
+/// sees a pending agent's pin (the human paste is the proof of enrollment).
+#[tokio::test]
+async fn fleet_changes_need_an_admin_uid() {
+    use fbhub::pb::hub::{BeginHubRotationRequest, FinishHubRotationRequest, RotateKeyRequest};
+    let hub = hub(&[]);
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h = hub.clone();
+    tokio::spawn(async move { h.serve(ln).await });
+    while hub.advertised().is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (token, _) = hub
+        .issue_token("web-1", "", Duration::from_secs(60))
+        .unwrap();
+    let ak = NodeKey::generate().unwrap();
+    let a = Agent::enrolling(token, &ak, "v".into()).unwrap();
+    tokio::time::timeout(WAIT, a.enroll(&CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    let id = ak.pin().agent_id();
+
+    let serve = |admin: bool| {
+        let (dir, sock, uid) = sock_dir();
+        let admin_uids = if admin {
+            vec![uid]
+        } else {
+            vec![uid.wrapping_add(1)]
+        };
+        let ctl = control::bind(ControlConfig {
+            socket: sock.clone(),
+            allow_uids: vec![uid],
+            admin_uids,
+        })
+        .unwrap();
+        tokio::spawn(ctl.serve(hub.clone(), CancellationToken::new()));
+        (dir, sock)
+    };
+    let (_d1, plain) = serve(false);
+    let mut c = control::connect(&plain).await.unwrap();
+    c.status(StatusRequest {}).await.unwrap();
+    let pending = c
+        .list_enrollments(ListEnrollmentsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .agents;
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].pin.is_empty(), "a pending pin is withheld");
+
+    let denied = |r: Result<(), tonic::Status>| {
+        let e = r.unwrap_err();
+        assert_eq!(e.code(), Code::PermissionDenied, "{e}");
+        assert!(e.message().contains("fbhub admin"), "{e}");
+    };
+    denied(
+        c.issue_token(IssueTokenRequest {
+            name: "web-2".into(),
+            expected_host: String::new(),
+            ttl_secs: 0,
+        })
+        .await
+        .map(|_| ()),
+    );
+    denied(
+        c.approve(ApproveRequest {
+            agent_id: id.clone(),
+            pin: ak.pin().to_string(),
+        })
+        .await
+        .map(|_| ()),
+    );
+    denied(
+        c.revoke(RevokeRequest {
+            agent_id: id.clone(),
+        })
+        .await
+        .map(|_| ()),
+    );
+    denied(
+        c.rotate_key(RotateKeyRequest {
+            agent_id: id.clone(),
+        })
+        .await
+        .map(|_| ()),
+    );
+    denied(
+        c.begin_hub_rotation(BeginHubRotationRequest::default())
+            .await
+            .map(|_| ()),
+    );
+    denied(
+        c.finish_hub_rotation(FinishHubRotationRequest { force: true })
+            .await
+            .map(|_| ()),
+    );
+    assert_eq!(
+        hub.registry().agents()[0].state,
+        fbhub::registry::AgentState::Pending,
+        "still pending"
+    );
+
+    // An admin sees the pin and approves.
+    let (_d2, admin) = serve(true);
+    let mut c = control::connect(&admin).await.unwrap();
+    let rec = &c
+        .list_enrollments(ListEnrollmentsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .agents[0];
+    assert_eq!(rec.pin, ak.pin().to_string());
+    c.approve(ApproveRequest {
+        agent_id: id,
+        pin: ak.pin().to_string(),
+    })
+    .await
+    .unwrap();
 }

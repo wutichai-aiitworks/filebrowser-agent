@@ -134,6 +134,18 @@ impl NodeKey {
         })
     }
 
+    /// The key's SPKI DER (ed25519).
+    pub fn spki(&self) -> Vec<u8> {
+        let mut v = ED25519_SPKI_PREFIX.to_vec();
+        v.extend_from_slice(self.pair.public_key().as_ref());
+        v
+    }
+
+    /// Signs `msg` (ed25519).
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        self.pair.sign(msg).as_ref().to_vec()
+    }
+
     /// The key's pin.
     pub fn pin(&self) -> Pin {
         Pin::of_ed25519(self.pair.public_key().as_ref()).expect("ed25519 public key is 32 bytes")

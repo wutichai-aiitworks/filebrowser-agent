@@ -12,6 +12,19 @@ Method:
 - Dependency scans: `cargo audit`, `cargo deny`, `govulncheck`.
 - Secret scan of git history.
 
+## Status update (2026-12-01, step 1)
+
+Fixed, with tests that fail without each fix (mutation-checked):
+
+- **B1** the agent returns the intent; filebrowser (Go) and the browser refuse to sign a challenge that isn't SHA-256 of an intent naming exactly the chosen agent, operation and arguments.
+- **B3** fbhub `control.admin_uids` (default `[0]`) for IssueToken, Approve, Revoke, RotateKey and hub rotation; pending pins hidden from non-admins; admin requests logged with uid and caller.
+- **B4** intents bind the object (dev, ino, type, size, ctime; replaced file; tree digest for recursive deletes); the agent re-checks it immediately before acting.
+- **B5** hub key announcements need an offline rotation key's signature (`[hub] rotation_keys`, written at enrollment); retired hub keys are never dropped; begin/finish serialized; finish switches before announcing.
+- **B7** sessions under revoked or retired keys are closed, and file calls refuse them.
+- **B2** documented as a residual risk (README, agents.md threat model, UI copy); a full fix needs a separate approval origin or local approver tool.
+
+Still open: B6, B8-B12 and the "should fix" list.
+
 ## Verdict: NOT ready for an enterprise production release
 
 The core engineering is strong:

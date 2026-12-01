@@ -71,29 +71,32 @@ fn delete_rules() {
         &[&key],
     )
     .unwrap();
+    // An approval binds what is there when it's issued; delete re-checks it.
+    let del =
+        |f: &Files, p: &str, rec: bool| f.delete_bound(p, rec).and_then(|b| f.delete(p, rec, &b));
     let denied = |r: Result<u64, FsError>| matches!(r, Err(FsError::Denied(_)));
 
-    assert!(denied(f.delete("/keep/k.txt", false)), "delete = never");
+    assert!(denied(del(&f, "/keep/k.txt", false)), "delete = never");
     assert!(
-        matches!(f.delete("/del", true), Err(FsError::Invalid(_))),
+        matches!(del(&f, "/del", true), Err(FsError::Invalid(_))),
         "a root itself"
     );
     assert!(matches!(
-        f.delete("/del/../keep/k.txt", false),
+        del(&f, "/del/../keep/k.txt", false),
         Err(FsError::Path(_))
     ));
-    assert!(denied(f.delete("/del/k.pem", false)), "deny glob");
+    assert!(denied(del(&f, "/del/k.pem", false)), "deny glob");
     assert!(
-        denied(f.delete("/del/out/secret.txt", false)),
+        denied(del(&f, "/del/out/secret.txt", false)),
         "parent links out"
     );
     assert!(
-        denied(f.delete("/del/haskey", true)),
+        denied(del(&f, "/del/haskey", true)),
         "tree holds the agent's key"
     );
     assert!(b.join("del/haskey/key").exists());
     assert!(
-        denied(f.delete("/del/tree", true)),
+        denied(del(&f, "/del/tree", true)),
         "tree holds a denied path"
     );
     assert!(
@@ -101,20 +104,20 @@ fn delete_rules() {
         "nothing removed when refused"
     );
     assert!(
-        matches!(f.delete("/del/dir", false), Err(FsError::Invalid(_))),
+        matches!(del(&f, "/del/dir", false), Err(FsError::Invalid(_))),
         "non-empty without recursive"
     );
     assert!(matches!(
-        f.delete("/del/missing", false),
+        del(&f, "/del/missing", false),
         Err(FsError::NotFound)
     ));
 
-    assert_eq!(f.delete("/del/a.txt", false).unwrap(), 1);
-    assert_eq!(f.delete("/del/empty", false).unwrap(), 1);
-    assert_eq!(f.delete("/del/dir", true).unwrap(), 3, "dir, sub and f");
-    assert_eq!(f.delete("/del/secret_link", false).unwrap(), 1);
+    assert_eq!(del(&f, "/del/a.txt", false).unwrap(), 1);
+    assert_eq!(del(&f, "/del/empty", false).unwrap(), 1);
+    assert_eq!(del(&f, "/del/dir", true).unwrap(), 3, "dir, sub and f");
+    assert_eq!(del(&f, "/del/secret_link", false).unwrap(), 1);
     assert_eq!(
-        f.delete("/del/out", true).unwrap(),
+        del(&f, "/del/out", true).unwrap(),
         1,
         "a link to a dir is removed as a link"
     );

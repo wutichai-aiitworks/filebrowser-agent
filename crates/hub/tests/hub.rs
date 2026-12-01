@@ -51,6 +51,7 @@ async fn start_hub(
 ) -> (Arc<Hub>, String) {
     let enrolled = agents.to_vec();
     let hub = Hub::new(HubConfig {
+        rotation_keys: vec![],
         key: key(),
         registry: common::registry(&enrolled),
         allow,
@@ -928,6 +929,7 @@ async fn hub_rejects_hostile_file_answers() {
 async fn per_ip_handshake_limit() {
     let ak = key();
     let hub = Hub::new(HubConfig {
+        rotation_keys: vec![],
         key: key(),
         registry: common::registry(&[ak.pin()]),
         allow: loopback(),

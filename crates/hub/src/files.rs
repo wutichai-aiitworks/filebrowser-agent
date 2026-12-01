@@ -192,6 +192,7 @@ pub fn policy(p: Option<&ap::Policy>) -> Option<hp::Policy> {
 }
 
 /// Forwards file RPCs; one per control service.
+#[derive(Clone)]
 pub struct Files {
     hub: Arc<Hub>,
 }
@@ -223,6 +224,12 @@ impl Files {
             .hub
             .session(agent_id)
             .ok_or_else(|| Status::unavailable(format!("agent {agent_id} is not connected")))?;
+        // B7: a session whose key was revoked or retired gets nothing.
+        if !self.hub.registry().is_active(&session.pin) {
+            return Err(Status::unavailable(format!(
+                "agent {agent_id} is not connected"
+            )));
+        }
         let root = match &v {
             VPath::Top => None,
             VPath::InRoot { root, .. } => Some((*root).to_string()),

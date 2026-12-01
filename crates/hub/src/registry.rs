@@ -124,6 +124,19 @@ pub struct HubKeys {
     /// fbhub keys retired by past rotations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired: Vec<String>,
+    /// B5: authorizations by an offline rotation key of the next key and
+    /// of the current one (agents told late still need it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorizations: Vec<StoredAuthorization>,
+}
+
+/// B5: a rotation key's authorization of a hub key (base64).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredAuthorization {
+    pub pin: String,
+    pub authorizer: String,
+    pub signature: String,
 }
 
 impl HubKeys {
@@ -175,6 +188,8 @@ pub enum RegistryError {
     NotActive(String, AgentState),
     #[error("that key is already known to fbhub")]
     KeyInUse,
+    #[error("{0}")]
+    Conflict(String),
     #[error(transparent)]
     Token(#[from] EnrollError),
     #[error("{0} is readable or writable by group/other; chmod 600")]
@@ -656,10 +671,50 @@ impl Registry {
         self.mutate(|st| {
             let text = next.to_string();
             if st.hub.next_pin.as_deref() != Some(&text) {
+                // An abandoned next key's authorization goes with it.
+                let old = st.hub.next_pin.take();
+                st.hub
+                    .authorizations
+                    .retain(|x| Some(&x.pin) != old.as_ref());
                 st.hub.next_pin = Some(text);
                 st.hub.acked.clear();
             }
             Ok(())
+        })
+    }
+
+    /// B5: records the authorization of the next key (it must be the one
+    /// in progress; the caller verified it).
+    pub fn hub_rotation_authorize(
+        &self,
+        next: &Pin,
+        a: &fbagent_core::hubkey::Authorization,
+    ) -> Result<(), RegistryError> {
+        self.mutate(|st| {
+            let text = next.to_string();
+            if st.hub.next_pin.as_deref() != Some(&text) {
+                return Err(RegistryError::Conflict(
+                    "that is not the hub key being rotated to".into(),
+                ));
+            }
+            st.hub.authorizations.retain(|x| x.pin != text);
+            st.hub.authorizations.push(StoredAuthorization {
+                pin: text,
+                authorizer: BASE64_NOPAD.encode(&a.authorizer),
+                signature: BASE64_NOPAD.encode(&a.signature),
+            });
+            Ok(())
+        })
+    }
+
+    /// B5: the stored authorization of hub key `pin`, if any.
+    pub fn hub_authorization(&self, pin: &Pin) -> Option<fbagent_core::hubkey::Authorization> {
+        let text = pin.to_string();
+        let st = self.lock();
+        let x = st.hub.authorizations.iter().find(|x| x.pin == text)?;
+        Some(fbagent_core::hubkey::Authorization {
+            authorizer: BASE64_NOPAD.decode(x.authorizer.as_bytes()).ok()?,
+            signature: BASE64_NOPAD.decode(x.signature.as_bytes()).ok()?,
         })
     }
 
@@ -691,7 +746,12 @@ impl Registry {
         told: &[String],
     ) -> Result<(), RegistryError> {
         self.mutate(|st| {
-            st.hub.next_pin = None;
+            // The next key is now the current one: keep only its
+            // authorization (agents told late need it).
+            let current = st.hub.next_pin.take();
+            st.hub
+                .authorizations
+                .retain(|x| Some(&x.pin) == current.as_ref());
             st.hub.acked.clear();
             st.hub.retired.extend(old.map(ToString::to_string));
             let excess = st.hub.retired.len().saturating_sub(MAX_RETIRED_PINS);
@@ -717,7 +777,10 @@ impl Registry {
     /// P5: drops a rotation whose next key is gone.
     pub fn hub_rotation_abort(&self) -> Result<(), RegistryError> {
         self.mutate(|st| {
-            st.hub.next_pin = None;
+            let old = st.hub.next_pin.take();
+            st.hub
+                .authorizations
+                .retain(|x| Some(&x.pin) != old.as_ref());
             st.hub.acked.clear();
             Ok(())
         })

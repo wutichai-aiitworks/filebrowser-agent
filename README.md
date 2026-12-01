@@ -88,6 +88,17 @@ key rotation and signed release packages.
   2. a socket directory closed to "other" and not group-writable;
   3. socket mode 0660.
   fbhub never deletes anything at the socket path except a stale socket.
+- **Two privilege levels on the socket.** `allow_uids` (filebrowser) may
+  read status and enrollments and use files. Changing the fleet (issue a
+  token, approve, revoke, rotate an agent's or fbhub's key) also needs the
+  peer uid in `admin_uids`, default `[0]`: root with the `fbhub` CLI. A
+  pending agent's fingerprint is shown only to admins. So a compromised
+  filebrowser can't enroll a rogue agent, revoke the fleet or touch hub
+  keys. Adding filebrowser's uid to `admin_uids` brings those actions back
+  to the UI, and takes that protection away.
+- **Stale sessions die.** When a key rotation completes or an agent is
+  revoked, every session under a key that is no longer active is closed,
+  and file calls refuse such a session even before it closes.
 - **Caps.** 1 MiB messages, 16 KiB headers, 8 concurrent streams. Configs
   are TOML with unknown keys rejected, and files writable by group or other
   are refused. Release builds use `panic = "abort"` and overflow checks,
@@ -214,15 +225,26 @@ Three per-root settings gate destructive operations behind a passkey:
 
 Each gated operation must be approved by a person whose passkey public key
 root listed in agent.toml (`[[approvers]]`). The **agent** verifies the
-approval, so a compromised filebrowser or fbhub can ask for one but never
-approve it.
+approval; fbhub only relays it.
 
 - `BeginApproval` (a delete, overwrite or rename op) returns a single-use
-  nonce (2 min) and the WebAuthn challenge `SHA-256(intent)`; the intent
-  names the agent, the operation and every argument (path and recursion;
-  path; from, to and replace), the nonce and the expiry, so one signature
-  approves exactly one operation. It refuses to issue a challenge for an
-  operation the root forbids or doesn't gate.
+  nonce (2 min), the **intent** text and the WebAuthn challenge
+  `SHA-256(intent)`. The intent names the agent, the operation and every
+  argument (path and recursion; path; from, to and replace), the **object
+  found there** (`object=kind:dev:ino:size:ctime_ns`, `replaces=` for a
+  rename's destination, `entries=` and a `tree=` digest of everything under
+  a recursive delete), the nonce and the expiry. It refuses to issue a
+  challenge for an operation the root forbids or doesn't gate.
+- **The client checks before anyone signs.** filebrowser (Go) and the
+  browser both verify that the challenge is the SHA-256 of the intent and
+  that the intent names exactly the agent, operation and arguments the
+  person chose, so a compromised fbhub can't swap in the challenge of
+  another operation (say, a recursive delete of the root).
+- **An approval is bound to the object, not the name.** Just before acting
+  the agent re-checks the object (and a recursive delete's tree) under the
+  opened parent; renaming another file into the approved name, changing
+  the file, or adding anything under an approved directory makes the
+  approval fail with "changed since it was approved".
 - `Delete`, `Put`'s header and `Rename` carry the nonce and assertion. The
   agent spends the nonce, then checks the credential is a listed
   approver, `clientDataJSON` (type, challenge, an allowed origin, not
@@ -236,20 +258,39 @@ approve it.
   unapproved `replace` is treated as no-replace: `PERMISSION_DENIED` if the
   file exists, and the final `RENAME_NOREPLACE` refuses a file that appears
   during the upload, so a race can't turn into an unapproved overwrite.
-- An overwrite approval names the target, not the new content: the
+- An overwrite approval names the target file, not the new content: the
   approver allows replacing that file once. A rename onto an existing file
   is an overwrite too, so it needs an approval when either gate is on.
 - The audit line names the approver.
+- **What the passkey gate does not cover.** WebAuthn has no trusted
+  display: the passkey prompt shows the site, not the operation. If
+  filebrowser *itself* is compromised, the JavaScript it serves can show one
+  operation and ask the passkey to sign another. The gate protects against
+  a compromised fbhub (or a tampered relay), not a compromised filebrowser;
+  that needs approvals on a separate origin or a local approver tool.
 
 ## fbhub key rotation (P5)
 
 fbhub can replace its own key without re-enrolling a single agent
-(`fbhub rotate-hub begin|finish|force-finish`, or **Rotate hub key** in
-Settings → Agents; both need the admin's password in filebrowser).
+(`fbhub rotate-hub begin --rotation-key PATH`, then `finish` or
+`force-finish`, as root).
+
+**A new hub key needs an offline rotation key.** Agents record a hub key
+only with an authorization: an ed25519 signature over
+`fbagent-hubkey/1\npin=<new pin>\n` by a rotation key listed in agent.toml
+(`[hub] rotation_keys`). Create one on offline media with
+`fbhub rotation-keygen --key /media/usb/rotation.key`, list its pin in
+hub.toml (`rotation_keys`; new agents get it at enrollment and
+`filebrowser-agent enroll` writes it to agent.toml) and in agent.toml on
+existing agents. Without rotation keys, hub key rotation is refused. So a
+compromised fbhub can't make agents trust a key of its own or retire the
+real one.
 
 1. **Begin.** fbhub writes its next key beside the current one
-   (`hub.key.next`, 0600) and announces it (`TrustHubKey`) to every agent,
-   live or as it connects. The agent records it in `<agent key>.hubpins`
+   (`hub.key.next`, 0600) and returns the statement to sign;
+   `--rotation-key` signs it and fbhub, after checking the signature
+   against `rotation_keys`, announces the key with it (`TrustHubKey`) to
+   every agent, live or as it connects. The agent records it in `<agent key>.hubpins`
    (0600; the root-owned agent.toml stays untouched) and from then on accepts
    either key. fbhub keeps serving the current key.
 2. **Finish.** Refused while an active agent hasn't recorded the next key
@@ -261,8 +302,10 @@ Settings → Agents; both need the admin's password in filebrowser).
 3. **Retire.** The exclusive announcement retires every other hub key on the
    agent, the agent.toml pin included, and a retired key is never trusted
    again: a leaked old hub key can't impersonate fbhub, and a replayed
-   announcement can't undo the rotation. Set `hub.pin` in agent.toml to the
-   new pin for future enrollments.
+   announcement can't undo the rotation. Retired keys are never forgotten
+   (a full list of 256 refuses further rotations instead). Set `hub.pin` in
+   agent.toml to the new pin for future enrollments; `status` reports
+   `hub_pins_differ_from_config` until then.
 
 A restart resumes a rotation in progress, completes a finish that crashed
 after replacing the key file, and abandons one whose next key is gone.
@@ -313,6 +356,7 @@ state = "$d/state.json"
 [control]
 socket = "$d/control.sock"
 allow_uids = [$(id -u)]
+admin_uids = [$(id -u)]   # local try-out only; production keeps the default [0]
 EOT
 chmod 600 $d/hub.toml
 $B/fbhub run --config $d/hub.toml &

@@ -6,11 +6,13 @@
 //! - [`enroll`]: the one-time enrollment string (`fbe1.…`).
 //! - [`file`]: the hardened reader for root-owned config files.
 //! - [`path`]: the virtual path grammar of file RPCs (P2).
+//! - [`hubkey`]: authorizations of a new fbhub key by an offline rotation key.
 //!
 //! Design and threat model: `filebrowser/docs/features/agents.md`.
 
 pub mod enroll;
 pub mod file;
+pub mod hubkey;
 pub mod identity;
 pub mod path;
 pub mod tls;

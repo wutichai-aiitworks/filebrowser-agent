@@ -11,15 +11,21 @@
 //!   trusted again, so a leaked old hub key can't impersonate the hub and a
 //!   replayed announcement can't undo the rotation.
 //!
-//! Announcements arrive only over a session pinned to a trusted hub key.
+//! Announcements arrive only over a session pinned to a trusted hub key,
+//! and each needs an authorization by an offline rotation key listed in
+//! agent.toml (B5, `fbagent_core::hubkey`), so fbhub can't introduce a key
+//! of its own. Retired keys are never forgotten (B5: dropping the oldest
+//! once let the config pin be trusted again); a full list is refused.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fbagent_core::identity::Pin;
 
-/// Cap on remembered keys of each kind.
+/// Cap on trusted (announced) keys.
 pub const MAX_PINS: usize = 16;
+/// Cap on retired keys; a rotation past it is refused, never forgotten.
+pub const MAX_RETIRED: usize = 256;
 
 /// Where the record lives for the agent key at `key`.
 pub fn path(key: &Path) -> PathBuf {
@@ -67,7 +73,7 @@ impl HubPins {
                 _ => return Err(format!("{}: bad line {line:?}", p.display())),
             }
         }
-        if out.trusted.len() > MAX_PINS || out.retired.len() > MAX_PINS {
+        if out.trusted.len() > MAX_PINS || out.retired.len() > MAX_RETIRED {
             return Err(format!("{}: too many entries", p.display()));
         }
         Ok(out)
@@ -92,17 +98,22 @@ impl HubPins {
             return Err("that hub key was retired and can't be trusted again".into());
         }
         if exclusive {
+            let mut retired = self.retired.clone();
             for p in self.trusted.iter().chain(std::iter::once(config_pin)) {
-                if *p != pin && !self.retired.contains(p) {
-                    self.retired.push(p.clone());
+                if *p != pin && !retired.contains(p) {
+                    retired.push(p.clone());
                 }
             }
+            if retired.len() > MAX_RETIRED {
+                return Err(format!(
+                    "more than {MAX_RETIRED} retired hub keys; re-enroll this agent"
+                ));
+            }
+            self.retired = retired;
             self.trusted = vec![pin];
         } else if !self.trusted.contains(&pin) {
             self.trusted.push(pin);
         }
-        let excess = self.retired.len().saturating_sub(MAX_PINS);
-        self.retired.drain(..excess);
         let excess = self.trusted.len().saturating_sub(MAX_PINS);
         self.trusted.drain(..excess);
         Ok(())
@@ -168,6 +179,27 @@ mod tests {
         );
         h3.save(&key).unwrap();
         assert_eq!(HubPins::load(&key).unwrap(), h3);
+    }
+
+    /// B5: however many rotations, the config pin stays retired.
+    #[test]
+    fn retired_keys_are_never_forgotten() {
+        let config = pin();
+        let mut h = HubPins::default();
+        for _ in 0..40 {
+            let k = pin();
+            h.trust(k.clone(), false, &config).unwrap();
+            h.trust(k, true, &config).unwrap();
+        }
+        assert!(h.retired.contains(&config));
+        assert!(!h.effective(&config).contains(&config));
+        assert!(h.trust(config.clone(), false, &config).is_err());
+        let mut full = HubPins {
+            trusted: vec![],
+            retired: (0..MAX_RETIRED).map(|_| pin()).collect(),
+        };
+        assert!(full.trust(pin(), true, &config).is_err(), "full: refused");
+        assert_eq!(full.retired.len(), MAX_RETIRED, "nothing dropped");
     }
 
     #[cfg(unix)]

@@ -46,6 +46,7 @@ async fn fx() -> Fx {
     let k = NodeKey::generate().unwrap();
     k.write_file(&key_path).unwrap();
     let hub = Hub::new(HubConfig {
+        rotation_keys: vec![],
         key: NodeKey::generate().unwrap(),
         registry: common::registry(&[k.pin()]),
         allow: vec!["127.0.0.0/8".parse().unwrap()],
@@ -250,4 +251,48 @@ async fn rotation_needs_a_live_active_agent() {
         reg.begin_rotation(&f.old.agent_id(), &other).is_err(),
         "revoked"
     );
+}
+
+/// B7: an agent that completes a rotation on a new connection but keeps
+/// its old one open (a compromised agent ignoring the switch): the old
+/// session is closed as soon as the new key's session completes the
+/// rotation, and a revoke closes sessions under any of the record's keys.
+#[tokio::test]
+async fn a_session_under_a_retired_key_does_not_live_on() {
+    let f = fx().await;
+    let old_id = f.old.agent_id();
+    let cancel = CancellationToken::new();
+    start_agent(&f, &cancel); // keeps the old key: never told to rotate
+    wait("old session", || f.hub.session(&old_id).is_some()).await;
+    let old = f.hub.session(&old_id).unwrap();
+
+    // The same host connects with its next key: that completes the
+    // rotation (as after RotateCommit) and retires the old key.
+    let tmp = tempfile::tempdir().unwrap();
+    let next_path = tmp.path().join("next.key");
+    let nk = NodeKey::generate().unwrap();
+    nk.write_file(&next_path).unwrap();
+    f.hub.registry().begin_rotation(&old_id, &nk.pin()).unwrap();
+    let a = Agent::new(f.addr.clone(), f.hub.pin(), &nk, "t".into())
+        .unwrap()
+        .with_key_path(next_path);
+    let c2 = CancellationToken::new();
+    let cc = c2.clone();
+    tokio::spawn(async move { a.run(cc).await });
+    let new_id = nk.pin().agent_id();
+    wait("new session", || f.hub.session(&new_id).is_some()).await;
+    tokio::time::timeout(WAIT, old.closed())
+        .await
+        .expect("the old key's session was closed");
+    assert!(!f.hub.registry().is_active(&f.old));
+    // The old agent can't get back in either.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(f.hub.session(&old_id).is_none());
+
+    // Revoke by the new ID: every session under the record goes.
+    let (_, was) = f.hub.revoke(&new_id).await.unwrap();
+    assert!(was);
+    wait("all closed", || f.hub.sessions().is_empty()).await;
+    cancel.cancel();
+    c2.cancel();
 }

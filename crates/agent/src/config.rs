@@ -65,6 +65,8 @@ pub enum ConfigError {
     Ctl(String),
     #[error("approvers: {0}")]
     Approvers(String),
+    #[error("hub.rotation_keys: {0}")]
+    RotationKeys(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,6 +273,8 @@ pub struct Policy {
 struct RawHub {
     address: String,
     pin: String,
+    #[serde(default)]
+    rotation_keys: Vec<String>,
 }
 
 /// Validated configuration.
@@ -279,6 +283,9 @@ pub struct Config {
     pub key: PathBuf,
     pub hub_address: String,
     pub hub_pin: Pin,
+    /// B5: offline keys that may authorize a new hub key (none: hub key
+    /// rotation is refused).
+    pub hub_rotation_keys: Vec<Pin>,
     pub policy: Policy,
     pub sandbox: Sandbox,
     /// P5: passkey approvers (validated).
@@ -308,6 +315,18 @@ impl Config {
             return Err(ConfigError::Address(raw.hub.address));
         }
         let hub_pin = Pin::parse(&raw.hub.pin)?;
+        if raw.hub.rotation_keys.len() > fbagent_core::hubkey::MAX_ROTATION_KEYS {
+            return Err(ConfigError::RotationKeys(format!(
+                "at most {} keys",
+                fbagent_core::hubkey::MAX_ROTATION_KEYS
+            )));
+        }
+        let hub_rotation_keys = raw
+            .hub
+            .rotation_keys
+            .iter()
+            .map(|p| Pin::parse(p).map_err(|e| ConfigError::RotationKeys(format!("{p:?}: {e}"))))
+            .collect::<Result<Vec<_>, _>>()?;
         let approvers = raw
             .approvers
             .iter()
@@ -332,6 +351,7 @@ impl Config {
             key: raw.key,
             hub_address: raw.hub.address,
             hub_pin,
+            hub_rotation_keys,
             policy,
             sandbox: raw.sandbox.landlock.unwrap_or_default(),
             approvers,

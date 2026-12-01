@@ -14,9 +14,19 @@ state = "/var/lib/fbhub/state.json"
 # handshakes_per_ip_per_min = 10   # per source IP, checked before any TLS byte
 # heartbeat_secs = 15   # a session silent for 3 intervals is closed
 
+# Offline keys whose signature authorizes a new hub key (fbhub key
+# rotation). Create one on offline media: fbhub rotation-keygen --key PATH.
+# New agents get these at enrollment. Without any, hub key rotation is
+# refused (agents never trust a key fbhub alone introduces).
+# rotation_keys = ["sha256:…"]
+
 [control]
 # Local API for filebrowser. The directory must be closed to "other" and not
 # group-writable, e.g. /run/fbhub owned fbhub:fbhub-ctl mode 0750, with
 # filebrowser in group fbhub-ctl. The socket itself is created 0660.
 socket     = "/run/fbhub/control.sock"
-allow_uids = [998]                  # filebrowser's uid (add 0 for root's CLI use)
+allow_uids = [998]                  # filebrowser's uid: status, listings, files
+# Uids that may also change the fleet: issue tokens, approve, revoke, rotate
+# keys. Default: root, via the fbhub CLI. Adding filebrowser's uid enables
+# those buttons in its UI, and lets a compromised filebrowser use them.
+# admin_uids = [0]

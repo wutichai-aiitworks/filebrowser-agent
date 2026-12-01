@@ -346,6 +346,18 @@ fn challenge(c: ap::ApprovalChallenge) -> Result<hp::ApprovalChallenge, Status> 
     if c.nonce.len() != 32 || c.challenge.len() != 32 || c.allow.is_empty() || c.allow.len() > 64 {
         return Err(data_loss("malformed challenge"));
     }
+    // B1: relayed untouched for the client to check; here only its shape
+    // and that it is what the challenge commits to.
+    let intent_ok = c.intent.len() <= 8192
+        && c.intent.starts_with("fbagent-approve/2\n")
+        && c.intent
+            .bytes()
+            .all(|b| b == b'\n' || (0x20..0x7f).contains(&b) || b >= 0x80)
+        && aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, c.intent.as_bytes()).as_ref()
+            == c.challenge.as_slice();
+    if !intent_ok {
+        return Err(data_loss("malformed approval intent"));
+    }
     let mut allow = Vec::with_capacity(c.allow.len());
     for a in c.allow {
         let rp_ok = !a.rp_id.is_empty()
@@ -362,6 +374,7 @@ fn challenge(c: ap::ApprovalChallenge) -> Result<hp::ApprovalChallenge, Status> 
         });
     }
     Ok(hp::ApprovalChallenge {
+        intent: c.intent,
         nonce: c.nonce,
         challenge: c.challenge,
         expires_unix_ms: c.expires_unix_ms,

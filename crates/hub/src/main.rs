@@ -38,10 +38,11 @@ use tokio_util::sync::CancellationToken;
 const DEFAULT_KEY: &str = "/var/lib/fbhub/hub.key";
 const DEFAULT_CONFIG: &str = "/etc/fbhub/hub.toml";
 const DEFAULT_SOCKET: &str = "/run/fbhub/control.sock";
-const USAGE: &str = "usage: fbhub <keygen|fingerprint|run|status|agents|disconnect ID|\
+const USAGE: &str = "usage: fbhub <keygen|fingerprint|rotation-keygen|run|status|agents|disconnect ID|\
                      token NAME|cancel-token ID|enrollments|approve ID FINGERPRINT|revoke ID|\
                      ls ID PATH|mkdir ID PATH|rotate ID|rotate-hub begin|finish|force-finish|version> \
-                     [--key PATH | --config PATH | --socket PATH | --host NAME | --ttl SECS]";
+                     [--key PATH | --config PATH | --socket PATH | --host NAME | --ttl SECS | \
+                     --rotation-key PATH]";
 
 type Res = Result<(), Box<dyn std::error::Error>>;
 
@@ -117,8 +118,9 @@ enum Ctl {
     Mkdir(String, String),
     /// Rotate an agent's key (P4).
     Rotate(String),
-    /// Begin (`None`) or finish (`Some(force)`) rotating fbhub's key (P5).
-    RotateHub(Option<bool>),
+    /// Begin (`None`, authorized with the rotation key at the path, B5) or
+    /// finish (`Some(force)`) rotating fbhub's key (P5).
+    RotateHub(Option<bool>, Option<PathBuf>),
 }
 
 fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
@@ -135,6 +137,26 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
             let path = Args::parse(rest, 0, &["--key"])?.path("--key", DEFAULT_KEY);
             return print_identity(out, &NodeKey::load_file(&path)?.pin());
         }
+        "rotation-keygen" => {
+            let a = Args::parse(rest, 0, &["--key"])?;
+            let path = a
+                .flags
+                .get("--key")
+                .map(PathBuf::from)
+                .ok_or("rotation-keygen needs --key PATH (offline media, not the hub host)")?;
+            let key = NodeKey::generate()?;
+            key.write_file(&path)?;
+            writeln!(
+                out,
+                "rotation key: {}\n\
+                 List it in hub.toml (rotation_keys = [\"{0}\"]) so new agents get it at\n\
+                 enrollment; existing agents need it in agent.toml [hub] rotation_keys.\n\
+                 Keep {} offline: whoever holds it can authorize a new hub key.",
+                key.pin(),
+                path.display()
+            )?;
+            return Ok(());
+        }
         "run" => return run(&Args::parse(rest, 0, &["--config"])?.path("--config", DEFAULT_CONFIG)),
         "version" => {
             writeln!(out, "{VERSION}")?;
@@ -148,7 +170,7 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
             (Ctl::Rotate(a.pos[0].clone()), a)
         }
         "rotate-hub" => {
-            let a = Args::parse(rest, 1, sock)?;
+            let a = Args::parse(rest, 1, &["--socket", "--rotation-key"])?;
             let step = match a.pos[0].as_str() {
                 "begin" => None,
                 "finish" => Some(false),
@@ -160,7 +182,8 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Res {
                     .into());
                 }
             };
-            (Ctl::RotateHub(step), a)
+            let rk = a.flags.get("--rotation-key").map(PathBuf::from);
+            (Ctl::RotateHub(step, rk), a)
         }
         "disconnect" | "cancel-token" | "revoke" => {
             let a = Args::parse(rest, 1, sock)?;
@@ -242,18 +265,44 @@ fn print_enrollment(out: &mut dyn Write, a: &Enrollment) -> std::io::Result<()> 
 
 type Client = fbhub::pb::hub::hub_client::HubClient<fbhub::h2::H2Channel>;
 
-async fn rotate_hub(c: &mut Client, step: Option<bool>, out: &mut dyn Write) -> Res {
+async fn rotate_hub(
+    c: &mut Client,
+    step: Option<bool>,
+    rotation_key: Option<&Path>,
+    out: &mut dyn Write,
+) -> Res {
     use fbhub::pb::hub::{BeginHubRotationRequest, FinishHubRotationRequest};
     let Some(force) = step else {
-        let r = c
-            .begin_hub_rotation(BeginHubRotationRequest {})
+        let mut r = c
+            .begin_hub_rotation(BeginHubRotationRequest::default())
             .await?
             .into_inner();
+        if let (false, Some(path)) = (r.authorized, rotation_key) {
+            let rk = NodeKey::load_file(path)?;
+            let next = Pin::parse(&r.next_hub_pin)?;
+            let a = fbagent_core::hubkey::Authorization::sign(&rk, &next);
+            r = c
+                .begin_hub_rotation(BeginHubRotationRequest {
+                    authorizer: a.authorizer,
+                    signature: a.signature,
+                })
+                .await?
+                .into_inner();
+        }
         writeln!(
             out,
             "hub pin:      {}\nnext hub pin: {}",
             r.hub_pin, r.next_hub_pin
         )?;
+        if !r.authorized {
+            writeln!(
+                out,
+                "NOT authorized yet, so not announced. Run again with --rotation-key PATH\n\
+                 (the offline key listed in rotation_keys); it signs:\n{}",
+                r.statement
+            )?;
+            return Ok(());
+        }
         if r.unacked_agents.is_empty() {
             writeln!(
                 out,
@@ -310,7 +359,7 @@ fn client(ctl: Ctl, socket: &Path, out: &mut dyn Write) -> Res {
                 )?;
                 Ok(())
             }
-            Ctl::RotateHub(step) => rotate_hub(&mut c, step, out).await,
+            Ctl::RotateHub(step, rk) => rotate_hub(&mut c, step, rk.as_deref(), out).await,
             Ctl::Mkdir(id, p) => {
                 let i = c
                     .mkdir_all(fbhub::pb::hub::FileRequest {
@@ -493,6 +542,7 @@ fn run(config: &Path) -> Res {
         per_ip_per_min: cfg.per_ip_per_min,
         key_path: Some(cfg.key.clone()),
         heartbeat: Some(cfg.heartbeat),
+        rotation_keys: cfg.rotation_keys.clone(),
     })?;
     runtime()?.block_on(async move {
         // Bind both sockets before accepting anything: a bad control socket

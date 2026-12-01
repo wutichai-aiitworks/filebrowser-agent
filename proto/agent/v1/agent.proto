@@ -101,7 +101,9 @@ service Agent {
   // TrustHubKey announces a hub key over the pinned session. Not exclusive:
   // the agent accepts it besides the keys it trusts (rotation started).
   // Exclusive: it becomes the only one and every other key, the agent.toml
-  // pin included, is retired for good (rotation finished).
+  // pin included, is retired for good (rotation finished). Either way it
+  // needs an authorization by an offline rotation key listed in agent.toml
+  // ([hub] rotation_keys): without one fbhub can't introduce a key.
   rpc TrustHubKey(TrustHubKeyRequest) returns (TrustHubKeyResponse);
 }
 
@@ -184,6 +186,9 @@ message EnrollResultRequest {
   string agent_id = 2;
   // Why it was refused; empty when accepted.
   string reason = 3;
+  // Pins of the offline keys that may authorize a new hub key; written to
+  // agent.toml ([hub] rotation_keys). At most 4.
+  repeated string rotation_keys = 4;
 }
 
 message EnrollResultResponse {}
@@ -341,6 +346,15 @@ message ApprovalChallenge {
   bytes challenge = 2;
   int64 expires_unix_ms = 3;
   repeated AllowedCredential allow = 4;
+  // The exact text approved: `challenge` is its SHA-256. Lines key=value:
+  // fbagent-approve/2, op, agent, the operation's arguments (path and
+  // recursive; path; from, to and replace), the object found there
+  // (object=kind:dev:ino:size:ctime_ns, replaces=… for a rename's
+  // destination, entries and tree for a recursive delete), nonce
+  // (base64url) and expires. A client must check, before anyone signs,
+  // that SHA-256(intent) is `challenge` and that op, agent and arguments
+  // are the operation the person chose: the relay could swap them.
+  string intent = 5;
 }
 
 message Approval {
@@ -365,6 +379,10 @@ message DeleteResponse {
 message TrustHubKeyRequest {
   string pin = 1;
   bool exclusive = 2;
+  // The rotation key (ed25519 SPKI DER) and its signature over
+  // "fbagent-hubkey/1\npin=<pin>\n" (fbagent-core hubkey).
+  bytes authorizer = 3;
+  bytes signature = 4;
 }
 
 message TrustHubKeyResponse {}

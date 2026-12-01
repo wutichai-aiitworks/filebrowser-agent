@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fbagent_core::enroll::EnrollToken;
+use fbagent_core::identity::Pin;
 use filebrowser_agent::agent::{Agent, Stopped};
 use filebrowser_agent::config::Config;
 use filebrowser_agent::files::Files;
@@ -241,16 +242,25 @@ fn enroll(token: &str, key_path: &Path, config: &Path, out: &mut dyn Write) -> R
         .to_str()
         .ok_or("key path must be UTF-8")
         .map(toml_str)??;
-    let text = format!(
-        "# Written by `filebrowser-agent enroll`. Owner root:root, mode 0644.\n\
-         key = {key_text}\n\n[hub]\naddress = {}\npin = \"{}\"\n{ROOTS_TEMPLATE}",
-        toml_str(&token.address)?,
-        token.hub_pin
-    );
-    Config::parse(&text)?; // never write a config `run` would refuse
+    let address = toml_str(&token.address)?;
+    let hub_pin = token.hub_pin.clone();
+    let config_text = |rotation: &[Pin]| {
+        let keys = rotation
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "# Written by `filebrowser-agent enroll`. Owner root:root, mode 0644.\n\
+             key = {key_text}\n\n[hub]\naddress = {address}\npin = \"{hub_pin}\"\n\
+             # Offline keys that may authorize a new hub key (hub key rotation).\n\
+             rotation_keys = [{keys}]\n{ROOTS_TEMPLATE}"
+        )
+    };
+    Config::parse(&config_text(&[]))?; // never write a config `run` would refuse
 
     let agent = Agent::enrolling(token, &key, filebrowser_agent::VERSION.to_string())?;
-    runtime()?.block_on(async {
+    let rotation = runtime()?.block_on(async {
         let cancel = CancellationToken::new();
         let c = cancel.clone();
         tokio::spawn(async move {
@@ -259,6 +269,8 @@ fn enroll(token: &str, key_path: &Path, config: &Path, out: &mut dyn Write) -> R
         });
         agent.enroll(&cancel).await
     })?;
+    let text = config_text(&rotation);
+    Config::parse(&text)?;
 
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -315,10 +327,17 @@ fn run(config: &Path) -> Res {
         filebrowser_agent::VERSION.to_string(),
     )?
     .with_files(files.clone())
-    .with_key_path(cfg.key.clone());
+    .with_key_path(cfg.key.clone())
+    .with_rotation_keys(cfg.hub_rotation_keys.clone());
     drop(key); // the TLS config holds what it needs
     for r in &files.policy().roots {
         tracing::info!(root = %r.name, path = %r.path, mode = %r.mode, "exporting");
+    }
+    if agent.hub_pins_differ_from_config() {
+        tracing::warn!(pins = ?agent.trusted_hub_pins(), "trusting hub keys other than agent.toml's pin (a hub key rotation)");
+    }
+    if cfg.hub_rotation_keys.is_empty() {
+        tracing::info!("hub key rotation disabled: [hub] rotation_keys is empty");
     }
     if iso.enforced {
         tracing::info!(isolation = %iso.summary, "sandboxed");
@@ -376,6 +395,7 @@ fn status_json(agent: &Agent, files: &Files) -> serde_json::Value {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .into();
+    v["hub_pins_differ_from_config"] = agent.hub_pins_differ_from_config().into();
     v["roots"] = p
         .roots
         .iter()

@@ -94,10 +94,19 @@ service Hub {
 
   // --- P5: fbhub's own key ---------------------------------------------
   // BeginHubRotation creates fbhub's next key (or returns the one in
-  // progress) and announces it to agents, which then accept either key.
-  // FinishHubRotation switches to it and retires the old key everywhere;
-  // FAILED_PRECONDITION while active agents haven't recorded it, unless
-  // force (those agents must then re-enroll).
+  // progress) and its `statement`. Agents accept a hub key only with an
+  // authorization: the statement signed by an offline rotation key they
+  // list (B5). Called again with that authorization, fbhub checks it
+  // against hub.toml rotation_keys and announces the key to agents, which
+  // then accept either key. FinishHubRotation switches to it and retires
+  // the old key everywhere; FAILED_PRECONDITION before it is authorized,
+  // and while active agents haven't recorded it, unless force (those
+  // agents must then re-enroll).
+  //
+  // B3: IssueToken, Approve, Revoke, RotateKey and the hub rotation RPCs
+  // need a peer uid in control.admin_uids (default: root); others get
+  // PERMISSION_DENIED. ListEnrollments shows a pending agent's pin only to
+  // admins.
   rpc BeginHubRotation(BeginHubRotationRequest) returns (HubRotationResponse);
   rpc FinishHubRotation(FinishHubRotationRequest) returns (HubRotationResponse);
 }
@@ -397,6 +406,15 @@ message ApprovalChallenge {
   bytes challenge = 2;
   int64 expires_unix_ms = 3;
   repeated AllowedCredential allow = 4;
+  // The exact text approved: `challenge` is its SHA-256. Lines key=value:
+  // fbagent-approve/2, op, agent, the operation's arguments (path and
+  // recursive; path; from, to and replace), the object found there
+  // (object=kind:dev:ino:size:ctime_ns, replaces=… for a rename's
+  // destination, entries and tree for a recursive delete), nonce
+  // (base64url) and expires. A client must check, before anyone signs,
+  // that SHA-256(intent) is `challenge` and that op, agent and arguments
+  // are the operation the person chose: the relay could swap them.
+  string intent = 5;
 }
 
 message Approval {
@@ -418,7 +436,12 @@ message DeleteFileResponse {
   string approved_by = 1;
 }
 
-message BeginHubRotationRequest {}
+message BeginHubRotationRequest {
+  // B5: the rotation key (ed25519 SPKI DER) and its signature over the
+  // statement; empty to create the next key and get the statement.
+  bytes authorizer = 1;
+  bytes signature = 2;
+}
 
 message FinishHubRotationRequest {
   bool force = 1;
@@ -431,4 +454,8 @@ message HubRotationResponse {
   string next_hub_pin = 2;
   // Begin: agents yet to record the next key; finish: agents left behind.
   repeated string unacked_agents = 3;
+  // Begin: what a rotation key signs to authorize the next key.
+  string statement = 4;
+  // Begin: whether the next key is authorized (and announced).
+  bool authorized = 5;
 }

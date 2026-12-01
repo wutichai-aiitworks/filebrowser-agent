@@ -65,6 +65,8 @@ pub enum Event {
         accepted: bool,
         agent_id: String,
         reason: String,
+        /// B5: the hub's rotation keys, for agent.toml.
+        rotation_keys: Vec<String>,
     },
 }
 
@@ -89,6 +91,8 @@ pub struct AgentService {
     key_path: Option<std::path::PathBuf>,
     /// The hub pin from agent.toml (P5 hub key rotation).
     hub_pin: Option<Pin>,
+    /// B5: offline keys that may authorize a new hub key.
+    rotation_keys: Vec<Pin>,
 }
 
 impl AgentService {
@@ -102,6 +106,7 @@ impl AgentService {
             files: Arc::new(Files::empty()),
             key_path: None,
             hub_pin: None,
+            rotation_keys: Vec::new(),
         }
     }
 
@@ -109,6 +114,13 @@ impl AgentService {
     #[must_use]
     pub fn with_hub_pin(mut self, pin: Pin) -> Self {
         self.hub_pin = Some(pin);
+        self
+    }
+
+    /// B5: the rotation keys an announced hub key must be authorized by.
+    #[must_use]
+    pub fn with_rotation_keys(mut self, keys: Vec<Pin>) -> Self {
+        self.rotation_keys = keys;
         self
     }
 
@@ -367,13 +379,14 @@ fn assertion(a: Option<pb::Approval>) -> crate::approve::Assertion {
 
 /// P5: verifies the approval a request carries for `op`, if it carries
 /// one (a nonce). `Ok(None)`: none was sent; the file op then decides
-/// whether it needed one. Returns the approver's name.
+/// whether it needed one. Returns the approver and what the approval is
+/// bound to.
 fn approval(
     files: &Files,
     op: &crate::approve::Op,
     nonce: &[u8],
     a: Option<pb::Approval>,
-) -> Result<Option<String>, FsError> {
+) -> Result<Option<crate::approve::Approved>, FsError> {
     if nonce.is_empty() {
         return Ok(None);
     }
@@ -500,6 +513,7 @@ impl Agent for AgentService {
             accepted: r.accepted,
             agent_id: r.agent_id,
             reason: r.reason,
+            rotation_keys: r.rotation_keys,
         });
         Ok(Response::new(EnrollResultResponse {}))
     }
@@ -674,9 +688,14 @@ impl Agent for AgentService {
                 path: header.path.clone(),
             };
             let who = approval(&files, &op, &header.nonce, header.approval)?;
-            let up = files.begin_put(&header.path, header.replace, header.limit, who.is_some())?;
+            let up = files.begin_put(
+                &header.path,
+                header.replace,
+                header.limit,
+                who.as_ref().map(|w| &w.bound),
+            )?;
             if let Some(who) = who {
-                tracing::warn!(target: "agent-op", op = "overwrite", path = %header.path, approved_by = %who, "overwrite with passkey approval");
+                tracing::warn!(target: "agent-op", op = "overwrite", path = %header.path, approved_by = %who.by, "overwrite with passkey approval");
             }
             run_upload(up, rx, header.mtime_unix_ms)
         });
@@ -728,9 +747,9 @@ impl Agent for AgentService {
                     replace: m.replace,
                 };
                 let who = approval(f, &op, &m.nonce, m.approval)?;
-                let i = f.rename(&m.from, &m.to, m.replace, who.is_some())?;
+                let i = f.rename(&m.from, &m.to, m.replace, who.as_ref().map(|w| &w.bound))?;
                 if let Some(who) = who {
-                    tracing::warn!(target: "agent-op", op = "rename", from = %m.from, to = %m.to, replace = m.replace, approved_by = %who, "renamed with passkey approval");
+                    tracing::warn!(target: "agent-op", op = "rename", from = %m.from, to = %m.to, replace = m.replace, approved_by = %who.by, "renamed with passkey approval");
                 }
                 Ok(i)
             },
@@ -811,33 +830,36 @@ impl Agent for AgentService {
                 None => String::new(),
             },
             move |f, m| {
-                let op = match m.op {
+                let (op, bound) = match m.op {
                     Some(P::Delete(d)) => {
-                        f.delete_target(&d.path)?;
-                        Op::Delete {
+                        let b = f.delete_bound(&d.path, d.recursive)?;
+                        let op = Op::Delete {
                             path: d.path,
                             recursive: d.recursive,
-                        }
+                        };
+                        (op, b)
                     }
                     Some(P::Overwrite(o)) => {
-                        f.overwrite_target(&o.path)?;
-                        Op::Overwrite { path: o.path }
+                        let b = f.overwrite_target(&o.path)?;
+                        (Op::Overwrite { path: o.path }, b)
                     }
                     Some(P::Rename(r)) => {
-                        f.rename_approval_target(&r.from, &r.to, r.replace)?;
-                        Op::Rename {
+                        let b = f.rename_approval_target(&r.from, &r.to, r.replace)?;
+                        let op = Op::Rename {
                             from: r.from,
                             to: r.to,
                             replace: r.replace,
-                        }
+                        };
+                        (op, b)
                     }
                     None => return Err(FsError::Invalid("no operation to approve")),
                 };
                 let c = f
                     .approvals()
-                    .begin(&id, op)
+                    .begin(&id, op, bound)
                     .map_err(|e| FsError::Approval(e.to_string()))?;
                 Ok(ApprovalChallenge {
+                    intent: c.intent,
                     nonce: c.nonce.to_vec(),
                     challenge: c.challenge.to_vec(),
                     expires_unix_ms: c.expires_unix_ms,
@@ -874,9 +896,9 @@ impl Agent for AgentService {
                     .approvals()
                     .verify(&op, &m.nonce, &assertion(m.approval))
                     .map_err(|e| FsError::Approval(e.to_string()))?;
-                let n = f.delete(&m.path, m.recursive)?;
-                tracing::warn!(target: "agent-op", op = "delete", path = %m.path, approved_by = %who, n, "deleted with passkey approval");
-                Ok(DeleteResponse { approved_by: who })
+                let n = f.delete(&m.path, m.recursive, &who.bound)?;
+                tracing::warn!(target: "agent-op", op = "delete", path = %m.path, approved_by = %who.by, n, "deleted with passkey approval");
+                Ok(DeleteResponse { approved_by: who.by })
             },
         )
         .await
@@ -894,11 +916,25 @@ impl Agent for AgentService {
             .ok_or_else(|| Status::failed_precondition("this agent can't record hub keys"))?;
         let r = req.into_inner();
         let pin = Pin::parse(&r.pin).map_err(|_| Status::invalid_argument("malformed hub pin"))?;
+        if self.rotation_keys.is_empty() {
+            tracing::warn!(rpc = "TrustHubKey", pin = %pin, "refused: no [hub] rotation_keys");
+            return Err(Status::failed_precondition(
+                "hub key rotation is not enabled on this agent ([hub] rotation_keys is empty)",
+            ));
+        }
+        let auth = fbagent_core::hubkey::Authorization {
+            authorizer: r.authorizer,
+            signature: r.signature,
+        };
+        let by = auth.verify(&pin, &self.rotation_keys).map_err(|e| {
+            tracing::warn!(rpc = "TrustHubKey", pin = %pin, error = %e, "refused: not authorized");
+            Status::permission_denied(format!("hub key not authorized: {e}"))
+        })?;
         let mut hp = crate::hubpins::HubPins::load(&key).map_err(Status::internal)?;
         hp.trust(pin.clone(), r.exclusive, &config_pin)
             .map_err(Status::failed_precondition)?;
         hp.save(&key).map_err(Status::internal)?;
-        tracing::warn!(rpc = "TrustHubKey", pin = %pin, exclusive = r.exclusive, "hub key recorded");
+        tracing::warn!(rpc = "TrustHubKey", pin = %pin, exclusive = r.exclusive, authorized_by = %by, "hub key recorded");
         Ok(Response::new(TrustHubKeyResponse {}))
     }
 }
@@ -1018,6 +1054,7 @@ mod tests {
             accepted: true,
             agent_id: "id".into(),
             reason: String::new(),
+            rotation_keys: vec!["k".into()],
         }))
         .await
         .unwrap();
@@ -1026,8 +1063,72 @@ mod tests {
             Some(Event::EnrollResult {
                 accepted: true,
                 agent_id: "id".into(),
-                reason: String::new()
+                reason: String::new(),
+                rotation_keys: vec!["k".into()],
             })
         );
+    }
+
+    /// B5: a hub key is recorded only with an authorization by a listed
+    /// rotation key, for exactly that key.
+    #[tokio::test]
+    async fn hub_keys_need_an_authorization() {
+        use fbagent_core::hubkey::Authorization;
+        use fbagent_core::identity::NodeKey;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("agent.key");
+        let (rot, other) = (NodeKey::generate().unwrap(), NodeKey::generate().unwrap());
+        let (config, next, evil) = (
+            NodeKey::generate().unwrap().pin(),
+            NodeKey::generate().unwrap().pin(),
+            NodeKey::generate().unwrap().pin(),
+        );
+        let svc = |keys: Vec<Pin>| {
+            AgentService::new("id".into(), "v".into())
+                .with_key_path(key.clone())
+                .with_hub_pin(config.clone())
+                .with_rotation_keys(keys)
+        };
+        let req = |pin: &Pin, a: Authorization, exclusive| {
+            Request::new(TrustHubKeyRequest {
+                pin: pin.to_string(),
+                exclusive,
+                authorizer: a.authorizer,
+                signature: a.signature,
+            })
+        };
+        let code = |r: Result<Response<TrustHubKeyResponse>, Status>| r.unwrap_err().code();
+        let good = Authorization::sign(&rot, &next);
+
+        assert_eq!(
+            code(
+                svc(vec![])
+                    .trust_hub_key(req(&next, good.clone(), true))
+                    .await
+            ),
+            tonic::Code::FailedPrecondition,
+            "no rotation keys: rotation disabled"
+        );
+        let s = svc(vec![rot.pin()]);
+        for (pin, a, why) in [
+            (&evil, Authorization::default(), "unsigned"),
+            (&evil, good.clone(), "authorization of another key"),
+            (&evil, Authorization::sign(&other, &evil), "unlisted signer"),
+        ] {
+            assert_eq!(
+                code(s.trust_hub_key(req(pin, a, true)).await),
+                tonic::Code::PermissionDenied,
+                "{why}"
+            );
+        }
+        let pins = crate::hubpins::HubPins::load(&key).unwrap();
+        assert_eq!(
+            pins.effective(&config),
+            vec![config.clone()],
+            "nothing recorded"
+        );
+        s.trust_hub_key(req(&next, good, true)).await.unwrap();
+        let pins = crate::hubpins::HubPins::load(&key).unwrap();
+        assert_eq!(pins.effective(&config), vec![next]);
     }
 }

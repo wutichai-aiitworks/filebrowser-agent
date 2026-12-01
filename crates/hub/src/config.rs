@@ -10,9 +10,14 @@
 //! # handshakes_per_ip_per_min = 10   # P4; checked before any TLS byte
 //! # heartbeat_secs = 15
 //!
+//! # B5: offline keys whose signature authorizes a new hub key (sent to
+//! # agents at enrollment; without one, hub key rotation is refused).
+//! # rotation_keys = ["sha256:…"]
+//!
 //! [control]
 //! socket     = "/run/fbhub/control.sock"
 //! allow_uids = [998]                # filebrowser's uid
+//! # admin_uids = [0]                # B3: may issue/approve/revoke/rotate
 //! ```
 
 use std::net::SocketAddr;
@@ -43,6 +48,8 @@ pub enum ConfigError {
     Range(&'static str, u64, u64),
     #[error("control.allow_uids must list at least one uid")]
     NoUids,
+    #[error("rotation_keys: {0}")]
+    RotationKeys(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +62,8 @@ struct Raw {
     max_handshakes: Option<u64>,
     handshakes_per_ip_per_min: Option<u64>,
     heartbeat_secs: Option<u64>,
+    #[serde(default)]
+    rotation_keys: Vec<String>,
     control: RawControl,
 }
 
@@ -63,6 +72,7 @@ struct Raw {
 struct RawControl {
     socket: PathBuf,
     allow_uids: Vec<u32>,
+    admin_uids: Option<Vec<u32>>,
 }
 
 /// Validated configuration.
@@ -77,6 +87,8 @@ pub struct Config {
     /// Handshakes one source IP may start per minute.
     pub per_ip_per_min: u32,
     pub heartbeat: Duration,
+    /// B5: offline keys that may authorize a new hub key.
+    pub rotation_keys: Vec<fbagent_core::identity::Pin>,
     pub control: ControlConfig,
 }
 
@@ -135,6 +147,20 @@ impl Config {
             600,
         )?;
         let heartbeat = ranged("heartbeat_secs", raw.heartbeat_secs, 15, 1, 60)?;
+        if raw.rotation_keys.len() > fbagent_core::hubkey::MAX_ROTATION_KEYS {
+            return Err(ConfigError::RotationKeys(format!(
+                "at most {}",
+                fbagent_core::hubkey::MAX_ROTATION_KEYS
+            )));
+        }
+        let rotation_keys = raw
+            .rotation_keys
+            .iter()
+            .map(|p| {
+                fbagent_core::identity::Pin::parse(p)
+                    .map_err(|_| ConfigError::RotationKeys(format!("{p:?} is not a sha256:… pin")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             key: raw.key,
             listen,
@@ -143,9 +169,11 @@ impl Config {
             max_handshakes: usize::try_from(max_handshakes).unwrap_or(32),
             per_ip_per_min: u32::try_from(per_ip).unwrap_or(10),
             heartbeat: Duration::from_secs(heartbeat),
+            rotation_keys,
             control: ControlConfig {
                 socket: raw.control.socket,
                 allow_uids: raw.control.allow_uids,
+                admin_uids: raw.control.admin_uids.unwrap_or_else(|| vec![0]),
             },
         })
     }

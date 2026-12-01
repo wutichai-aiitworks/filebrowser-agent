@@ -124,6 +124,8 @@ fn last_field(out: &str, label: &str) -> String {
 struct Site {
     dir: tempfile::TempDir,
     hub_pin: String,
+    /// B5: the offline rotation key's pin (hub.toml rotation_keys).
+    rotation_pin: String,
     socket: String,
     config: PathBuf,
 }
@@ -186,6 +188,12 @@ fn site() -> (Site, Proc) {
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let hub_key = dir.path().join("hub.key");
     let out = cli(&hub_bin(), &["keygen", "--key", hub_key.to_str().unwrap()]);
+    let rot_key = dir.path().join("rotation.key");
+    let rot = cli(
+        &hub_bin(),
+        &["rotation-keygen", "--key", rot_key.to_str().unwrap()],
+    );
+    let rotation_pin = last_field(&rot, "rotation key:");
     let socket = dir.path().join("control.sock");
     let state = dir.path().join("state.json");
     let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir.path()).unwrap());
@@ -194,11 +202,12 @@ fn site() -> (Site, Proc) {
         &config,
         &format!(
             "key = {hub_key:?}\nlisten = \"127.0.0.1:{}\"\nallow = [\"127.0.0.0/8\"]\n\
-             state = {state:?}\nheartbeat_secs = 1\n[control]\nsocket = {socket:?}\nallow_uids = [{uid}]\n",
+             state = {state:?}\nheartbeat_secs = 1\nrotation_keys = [\"{rotation_pin}\"]\n[control]\nsocket = {socket:?}\nallow_uids = [{uid}]\nadmin_uids = [{uid}]\n",
             free_port()
         ),
     );
     let s = Site {
+        rotation_pin,
         hub_pin: last_field(&out, "hub pin:"),
         socket: socket.to_str().unwrap().to_string(),
         config,
@@ -225,6 +234,12 @@ fn binaries_enroll_approve_session_revoke() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout.contains("PENDING"), "{stdout}");
+    // B5: the hub's rotation key is written to agent.toml.
+    let written = std::fs::read_to_string(s.path("a.toml")).unwrap();
+    assert!(
+        written.contains(&format!("rotation_keys = [\"{}\"]", s.rotation_pin)),
+        "{written}"
+    );
     let id = last_field(&stdout, "agent id:");
     let fp = last_field(&stdout, "fingerprint:");
     let mode = std::fs::metadata(s.path("a.key"))
