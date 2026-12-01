@@ -3,13 +3,13 @@
   "diagram_type": "architecture",
   "meta": {
     "title": "filebrowser-agent Deployment with the filebrowser Control Plane",
-    "output": "docs/architect/filebrowser-agent-deployment.html",
+    "output": ".archify/architecture-deployment-20261201-082033/deployment.html",
     "quality_profile": "showcase",
     "locale": "en",
     "repository": {
       "url": "git@github-aiitworks:wutichai-aiitworks/filebrowser-agent.git",
       "link_mode": "local-only",
-      "revision": "c4a6456806c566336be7fb58a1b5755c6192d166"
+      "revision": "f6ff449fdee71f100e8998a939b46ae9026976c9"
     }
   },
   "layout": {
@@ -27,14 +27,14 @@
       "id": "filebrowser",
       "type": "frontend",
       "label": "filebrowser (Go)",
-      "sublabel": "UI · Agents · Browse · passkey approvals · hub key rotation",
+      "sublabel": "UI · Agents · Browse · checks each approval's intent",
       "tag": "CP host",
       "explanation": "filebrowser does not link Rust. Its agents package (in the filebrowser fork) is a gRPC client generated from a byte-identical copy of proto/hub/v1/hub.proto; http/agents.go serves admin-only /api/agents/* with currentPassword re-auth for issue, approve and revoke, and the Settings → Agents page drives it. A pending agent's fingerprint is withheld: the admin pastes the one printed on the target. P2: Settings → Agents → Browse lists an agent's exported roots and downloads files (read-only) through /api/agents/{id}/fs; the client re-validates every name and re-checks each download's byte count and SHA-256, and aborts a download that fails mid-stream. P3: on rw roots the Browse page uploads (streamed, hashed, replace only after confirming), creates folders, renames and changes permissions where allowed; there is no delete. P5: registers approver passkeys and prints the [[approvers]] snippet; deletes run navigator.credentials.get on the agent's challenge and forward the assertion unchanged; Rotate hub key begins and finishes fbhub's key rotation (re-auth).",
       "sources": [
         {
           "path": "proto/hub/v1/hub.proto",
           "line": 12,
-          "end_line": 103,
+          "end_line": 112,
           "label": "fbhub.v1.Hub service"
         }
       ]
@@ -43,20 +43,20 @@
       "id": "cli",
       "type": "frontend",
       "label": "fbhub CLI",
-      "sublabel": "token · approve · revoke · rotate · rotate-hub",
+      "sublabel": "root: token · approve · revoke · rotate-hub --rotation-key",
       "tag": "CP host",
       "sources": [
         {
           "path": "crates/hub/src/main.rs",
-          "line": 124,
-          "end_line": 207,
-          "label": "dispatch"
+          "line": 126,
+          "end_line": 230,
+          "label": "dispatch (incl. rotation-keygen)"
         },
         {
           "path": "crates/hub/src/main.rs",
-          "line": 245,
-          "end_line": 328,
-          "label": "control API client + rotate-hub"
+          "line": 268,
+          "end_line": 337,
+          "label": "rotate-hub: sign + authorize"
         }
       ]
     },
@@ -64,21 +64,27 @@
       "id": "socket",
       "type": "security",
       "label": "control.sock",
-      "sublabel": "/run/fbhub · peer uid ∈ allow_uids",
+      "sublabel": "peer uid ∈ allow_uids; fleet changes need admin_uids",
       "tag": "CP host",
       "explanation": "Unix socket only, never on a network. Every connection's kernel peer uid must be in control.allow_uids before any HTTP/2 byte; the directory must be closed to other users and not group-writable; socket mode 0660.",
       "sources": [
         {
           "path": "crates/hub/src/control.rs",
-          "line": 78,
-          "end_line": 107,
+          "line": 85,
+          "end_line": 112,
           "label": "bind: dir + socket checks"
         },
         {
           "path": "crates/hub/src/control.rs",
-          "line": 110,
-          "end_line": 159,
+          "line": 116,
+          "end_line": 172,
           "label": "serve: peer_cred uid check"
+        },
+        {
+          "path": "crates/hub/src/control.rs",
+          "line": 201,
+          "end_line": 212,
+          "label": "admin tier (B3)"
         }
       ]
     },
@@ -92,21 +98,21 @@
       "sources": [
         {
           "path": "crates/hub/src/hub.rs",
-          "line": 283,
-          "end_line": 330,
-          "label": "serve: allow + handshake cap"
-        },
-        {
-          "path": "crates/hub/src/hub.rs",
-          "line": 340,
-          "end_line": 428,
+          "line": 351,
+          "end_line": 437,
           "label": "open: TLS, ALPN, Hello"
         },
         {
           "path": "crates/hub/src/hub.rs",
-          "line": 683,
-          "end_line": 792,
-          "label": "hub key rotation: announce, begin, finish"
+          "line": 587,
+          "end_line": 599,
+          "label": "close stale sessions (B7)"
+        },
+        {
+          "path": "crates/hub/src/hub.rs",
+          "line": 718,
+          "end_line": 868,
+          "label": "hub key rotation: authorized begin/finish"
         }
       ]
     },
@@ -114,26 +120,26 @@
       "id": "state",
       "type": "database",
       "label": "state.json",
-      "sublabel": "registry · pins + token hashes · hub rotation, 0600",
+      "sublabel": "registry · pins + token hashes · rotation + authorization, 0600",
       "tag": "/var/lib/fbhub",
       "explanation": "Pending / active / revoked agents and outstanding tokens. Only SHA-256 of each secret is stored. Rewritten atomically (temp file, fsync, rename, fsync dir); refused on load if group/other can read it or an ID does not match its pin.",
       "sources": [
         {
           "path": "crates/hub/src/registry.rs",
-          "line": 265,
-          "end_line": 297,
+          "line": 282,
+          "end_line": 312,
           "label": "open + permission checks"
         },
         {
           "path": "crates/hub/src/registry.rs",
-          "line": 466,
-          "end_line": 538,
+          "line": 483,
+          "end_line": 553,
           "label": "redeem: burn first"
         },
         {
           "path": "crates/hub/src/registry.rs",
-          "line": 649,
-          "end_line": 724,
+          "line": 665,
+          "end_line": 787,
           "label": "hub key rotation state"
         }
       ]
@@ -147,20 +153,20 @@
       "sources": [
         {
           "path": "crates/core/src/identity.rs",
-          "line": 142,
-          "end_line": 180,
+          "line": 156,
+          "end_line": 192,
           "label": "write_file / load_file"
         },
         {
           "path": "crates/hub/src/main.rs",
-          "line": 479,
-          "end_line": 519,
+          "line": 528,
+          "end_line": 569,
           "label": "run: load key + registry"
         },
         {
           "path": "crates/hub/src/hub.rs",
-          "line": 98,
-          "end_line": 118,
+          "line": 104,
+          "end_line": 121,
           "label": "restart: resume / complete / abandon"
         }
       ]
@@ -174,9 +180,9 @@
       "sources": [
         {
           "path": "crates/hub/src/config.rs",
-          "line": 104,
-          "end_line": 151,
-          "label": "listen/allow validation"
+          "line": 117,
+          "end_line": 179,
+          "label": "listen/allow/rotation_keys validation"
         }
       ]
     },
@@ -190,21 +196,21 @@
       "sources": [
         {
           "path": "crates/agent/src/agent.rs",
-          "line": 324,
-          "end_line": 414,
+          "line": 353,
+          "end_line": 444,
           "label": "connection: TLS + serve"
         },
         {
           "path": "crates/agent/src/approve.rs",
-          "line": 294,
-          "end_line": 396,
-          "label": "passkey approvals: begin + verify (all ops)"
+          "line": 357,
+          "end_line": 465,
+          "label": "approvals: begin (intent) + verify"
         },
         {
           "path": "crates/agent/src/service.rs",
-          "line": 886,
-          "end_line": 903,
-          "label": "TrustHubKey"
+          "line": 908,
+          "end_line": 939,
+          "label": "TrustHubKey: authorization required"
         }
       ]
     },
@@ -212,26 +218,26 @@
       "id": "agentcfg",
       "type": "database",
       "label": "agent.toml + agent.key",
-      "sublabel": "root:root 0644 · fbagent 0600 (+ .hubpins)",
+      "sublabel": "root:root 0644 (rotation_keys) · fbagent 0600 (+ .hubpins)",
       "tag": "target server",
       "explanation": "Written by `filebrowser-agent enroll` only after the hub accepts the token (with no roots exported). Root edits [[roots]], [limits] and [deny]; the agent user can read the config but not change it, and nothing in the protocol can change it. P5: [[approvers]] lists the passkeys that may approve deletes; agent.key.hubpins (agent-owned, 0600) records announced and retired hub keys, so the root-owned config never changes.",
       "sources": [
         {
           "path": "crates/agent/src/main.rs",
-          "line": 219,
-          "end_line": 284,
+          "line": 223,
+          "end_line": 296,
           "label": "enroll: key + config"
         },
         {
           "path": "crates/agent/src/config.rs",
-          "line": 298,
-          "end_line": 339,
+          "line": 305,
+          "end_line": 359,
           "label": "config load/parse"
         },
         {
           "path": "crates/agent/src/hubpins.rs",
-          "line": 76,
-          "end_line": 109,
+          "line": 84,
+          "end_line": 120,
           "label": "hub keys: effective + trust"
         }
       ]
@@ -240,7 +246,7 @@
       "id": "roots",
       "type": "security",
       "label": "Exported roots",
-      "sublabel": "[[roots]] · cap-std · ro or rw · passkey-gated ops",
+      "sublabel": "[[roots]] · cap-std · ro or rw · approvals bound to the object",
       "tag": "target server",
       "explanation": "Each root is a cap-std directory capability opened at start (openat2 RESOLVE_BENEATH on Linux). Paths resolve one lstat/readlink at a time without opening anything; deny globs apply to the requested and the resolved path; Open refuses non-regular files and the agent's own key/config by device and inode. Roots that are system directories need allow_dangerous_root; a root containing the key or config is always refused. P3: roots marked mode = \"rw\" accept atomic uploads (temp file, verified SHA-256 trailer, fsync, RENAME_NOREPLACE), mkdir, rename and opt-in chmod, each through a parent directory opened beneath the root. A writable root must also be in the systemd unit's ReadWritePaths. P5: roots with delete = \"passkey\" (rw only) allow delete, each approved by a passkey; a recursive delete is refused whole if anything inside is denied or protected. overwrite = \"passkey\" gates replacing an existing file (upload or rename onto it) and rename = \"passkey\" gates every rename; both default to \"allow\". Without an approval a gated replace is downgraded to RENAME_NOREPLACE, so a file that appears mid-upload is never clobbered.",
       "sources": [
@@ -252,15 +258,15 @@
         },
         {
           "path": "crates/agent/src/write.rs",
-          "line": 117,
-          "end_line": 380,
-          "label": "writes + overwrite/rename gates"
+          "line": 72,
+          "end_line": 94,
+          "label": "object an approval binds (B4)"
         },
         {
           "path": "crates/agent/src/write.rs",
-          "line": 384,
-          "end_line": 454,
-          "label": "delete: target + walk"
+          "line": 573,
+          "end_line": 595,
+          "label": "delete: re-check, then remove"
         }
       ]
     },
@@ -274,15 +280,30 @@
       "sources": [
         {
           "path": "crates/agent/src/ctl.rs",
-          "line": 79,
-          "end_line": 144,
-          "label": "bind + serve: peer uid"
+          "line": 81,
+          "end_line": 97,
+          "label": "bind: peer uid"
         },
         {
           "path": "crates/agent/src/main.rs",
-          "line": 286,
-          "end_line": 363,
+          "line": 298,
+          "end_line": 382,
           "label": "run: bind before sandbox"
+        }
+      ]
+    },
+    {
+      "id": "rotkey",
+      "type": "security",
+      "label": "Rotation key (offline)",
+      "sublabel": "ed25519 · authorizes a new hub key",
+      "tag": "offline",
+      "sources": [
+        {
+          "path": "crates/core/src/hubkey.rs",
+          "line": 20,
+          "end_line": 57,
+          "label": "statement · sign · verify"
         }
       ]
     }
@@ -338,7 +359,7 @@
     {
       "from": "filebrowser",
       "to": "socket",
-      "label": "gRPC/h2: admin + file RPCs"
+      "label": "gRPC/h2: file RPCs (non-admin)"
     },
     {
       "from": "cli",
@@ -376,7 +397,7 @@
     {
       "from": "fbhub",
       "to": "agent",
-      "label": "reverse gRPC: Hello · Heartbeat · Revoke · files · approvals · TrustHubKey",
+      "label": "reverse gRPC: files · approvals · signed TrustHubKey",
       "variant": "emphasis"
     },
     {
@@ -393,6 +414,11 @@
       "from": "agent",
       "to": "ctl",
       "label": "read-only status"
+    },
+    {
+      "from": "rotkey",
+      "to": "cli",
+      "label": "signs hub key (rotation only)"
     }
   ],
   "cards": [
@@ -402,28 +428,27 @@
       "items": [
         "WireGuard (Noise IK) under pinned TLS 1.3: two independent mutual authentications",
         "Agent pins hub.key from the enrollment string before sending anything",
-        "Unknown keys pass TLS only while a token is outstanding, and only to enroll",
         "Every agent answer is re-validated by fbhub and again by filebrowser; downloads carry a SHA-256 trailer",
-        "Kernel layers on each agent: Landlock + systemd sandbox around the cap-std jail; releases verified by SSH signature before install",
-        "Deletes, and overwrites or renames on gated roots, need a passkey approval the agent verifies itself: filebrowser and fbhub can request, never approve"
+        "Passkey approvals: the agent verifies them, bound to the object found; filebrowser and the browser check each challenge names the chosen operation",
+        "A new hub key is trusted only with an offline rotation key's signature listed in agent.toml"
       ]
     },
     {
       "dot": "cyan",
       "title": "Who can call whom",
       "items": [
-        "fbhub is the HTTP/2 client: only it opens streams",
-        "The agent binary has no gRPC client code; it never calls the hub",
-        "filebrowser reaches agents only through fbhub's uid-checked socket, as an admin who re-entered their password"
+        "fbhub is the HTTP/2 client: only it opens streams; the agent never calls the hub",
+        "filebrowser's uid gets files and status; issue, approve, revoke and rotation need admin_uids (default root, via the fbhub CLI)",
+        "Sessions under revoked or retired keys are closed and refused"
       ]
     },
     {
       "dot": "amber",
-      "title": "P5 as built",
+      "title": "Residual risks",
       "items": [
-        "fbhub key rotation: next key announced over pinned sessions; finish retires the old key on every agent",
-        "Releases: CycloneDX SBOM per binary inside the signed tarball; macOS launchd package (reduced isolation)",
-        "Residual: new files, chmod, and overwrite/rename on roots left at \"allow\" need only mode = rw; keep roots ro unless writes are needed"
+        "A compromised filebrowser can show one operation and ask the passkey to sign another (no trusted display)",
+        "New files, chmod, and overwrite/rename on roots left at \"allow\" need only mode = rw",
+        "Open from the review: B6, B8-B12 (deny-glob case, fbhub deadlines, noauth, deps, supply chain, release)"
       ]
     }
   ]
