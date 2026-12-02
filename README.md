@@ -395,3 +395,34 @@ both daemons, and `deploy/macos/` the launchd job and installer.
    systemd as PID 1, Landlock required, serving a read and a write; and a
    signed release that verifies (tampered, wrong-signer and foreign
    signatures refused) and installs. Without Docker these show as SKIP.
+
+## CI (Woodpecker)
+
+`.woodpecker/main-ci.yml` is the only pipeline. It runs on branch pushes
+(not `main`), manual runs and `v*` tags, never on pull requests:
+
+| Step | Gate |
+|---|---|
+| `test` | workspace tests with llvm-cov (`lcov.info` for Sonar), including the binary e2e test; fails unless the Landlock suite actually ran |
+| `lint` | `cargo fmt --check`, clippy `-D warnings` |
+| `cargo-deny` | advisories, licences, bans, sources (`deny.toml`) |
+| `gitleaks` | secret scan (`.gitleaks.toml`) |
+| `units` | `systemd-analyze security` ≤ 1.5 on both units (`scripts/ci/units-gate.sh`, shared with `linux-check.sh`) |
+| `sonar` | SonarQube quality gate |
+| `trivy` | HIGH/CRITICAL fixable vulnerabilities in both images (`.trivyignore`); binaries are built with `cargo auditable`, so the Rust crates are scanned too |
+| `build-and-push` | multi-arch images, only after every gate passed |
+
+Images (static musl on distroless, non-root 65532, tagged `latest` and
+the version from `scripts/ci/image-version.sh`):
+`$REGISTRY_NAMESPACE/fbhub` (sidecar next to filebrowser) and
+`$REGISTRY_NAMESPACE/filebrowser-agent`. See `Dockerfile` for mounts.
+
+CI never holds the release signing key. Signed tarballs for systemd hosts
+are still built offline with `RELEASE_KEY=… scripts/package.sh`.
+
+Secrets: `SONAR_TOKEN`, `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`,
+`REGISTRY_NAMESPACE`, `DISCORD_WEBHOOK` (the same as filebrowser).
+
+filebrowser's own pipeline builds this repo at the revision its vendored
+`hub.proto` came from and runs its Go client against these binaries
+(`agents.TestRealFbhub`), so that revision must be pushed.

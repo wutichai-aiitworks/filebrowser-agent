@@ -32,15 +32,8 @@ if [[ "$what" == all || "$what" == rust ]]; then
 fi
 
 if [[ "$what" == all || "$what" == units ]]; then
-  docker run --rm --platform "$PLATFORM" -v "$PWD/deploy":/deploy:ro "$IMAGE" sh -c "
-    fail=0
-    for u in filebrowser-agent fbhub; do
-      line=\$(systemd-analyze security --offline=true /deploy/\$u.service 2>&1 | grep 'Overall exposure')
-      echo \"\$line\"
-      score=\$(echo \"\$line\" | sed -E 's/.*: ([0-9.]+) .*/\\1/')
-      awk -v s=\"\$score\" -v m=$MAX_EXPOSURE 'BEGIN{exit !(s<=m)}' || fail=1
-    done
-    exit \$fail"
+  docker run --rm --platform "$PLATFORM" -v "$PWD":/src:ro -e MAX_EXPOSURE="$MAX_EXPOSURE" \
+    "$IMAGE" sh /src/scripts/ci/units-gate.sh /src/deploy
   echo "PASS units: systemd-analyze exposure <= $MAX_EXPOSURE"
 fi
 

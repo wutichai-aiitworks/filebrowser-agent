@@ -1,0 +1,16 @@
+# gitleaks (.woodpecker/main-ci.yml): default rules over the checked-out tree.
+# Build output and CI state are skipped: other steps write them into the same
+# workspace while this one runs.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "build output and CI state"
+paths = [
+  '''^target/''',
+  '''^dist/''',
+  '''^\.scannerwork/''',
+  '''^\.ci-status/''',
+  '''^lcov\.info$''',
+  '''^image-scan-.*\.tar$''',
+]

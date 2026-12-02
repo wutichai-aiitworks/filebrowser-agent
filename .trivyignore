@@ -1,0 +1,2 @@
+# Trivy exceptions for the fbhub / filebrowser-agent images (.woodpecker/main-ci.yml).
+# One vulnerability id per line, each with a comment giving the reason and a review date.

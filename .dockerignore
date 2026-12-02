@@ -1,0 +1,14 @@
+# Build context for Dockerfile: sources only. Never keys, build output or CI state.
+.git
+target
+dist
+lcov.info
+.scannerwork
+.ci-status
+.archify
+docs
+*.key
+*.key.next
+*.hubpins
+*.cdx.json
+*.tar

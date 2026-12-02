@@ -1,0 +1,229 @@
+# The one pipeline of this repo (same shape as filebrowser / supertokens-gateway):
+#   test (+ coverage, e2e, Landlock) · lint · cargo-deny · gitleaks · units gate
+#   -> sonar -> image scan (Trivy) -> build/push fbhub + filebrowser-agent images -> notify.
+# Any failing gate blocks build-and-push.
+# Runs on branch pushes, manual runs and v* tags. Not on main: a PR merge is a push
+# to main, and the release tag builds that same commit. No pull_request trigger.
+#
+# Images (multi-arch, static musl on distroless): $REGISTRY_NAMESPACE/fbhub and
+# $REGISTRY_NAMESPACE/filebrowser-agent, tagged latest + <version> (scripts/ci/image-version.sh).
+# Signed release tarballs for systemd hosts stay offline: RELEASE_KEY=… scripts/package.sh.
+# Secrets: SONAR_TOKEN, DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, REGISTRY_NAMESPACE, DISCORD_WEBHOOK.
+when:
+  - event: push
+    branch:
+      exclude: [main]
+  - event: manual
+  - event: tag
+    ref: refs/tags/v*
+
+steps:
+  # ── Tests with coverage (lcov.info feeds sonar). Includes the fbhub <-> agent
+  #    binary e2e test and, on Linux, the Landlock suite (crates/agent/tests/sandbox.rs). ──
+  test:
+    image: rust:1.97-bookworm
+    commands:
+      - |
+        set -e
+        mkdir -p .ci-status
+        chmod 777 .ci-status
+        echo running > .ci-status/test
+        # protoc: tonic build scripts. cmake: aws-lc. Same as scripts/ci/linux.Dockerfile.
+        apt-get update
+        apt-get install -y --no-install-recommends protobuf-compiler cmake
+        rm -rf /var/lib/apt/lists/*
+        rustup component add llvm-tools-preview
+        cargo install cargo-llvm-cov --version '^0.9' --locked
+        # dash has no pipefail: capture the log, then judge the exit code itself.
+        if ! cargo llvm-cov --locked --workspace --lcov --output-path lcov.info > /tmp/test.log 2>&1; then
+          tail -200 /tmp/test.log
+          exit 1
+        fi
+        grep -E '^ +Running |^test result' /tmp/test.log || true
+        # The Landlock suite must have run here, not been compiled out or skipped.
+        grep -q 'landlock_confines_the_agent_to_its_roots_key_config_and_hub ... ok' /tmp/test.log
+        cargo llvm-cov report --summary-only | tail -1
+        echo success > .ci-status/test
+
+  # ── Lint: rustfmt + clippy (warnings are errors). ──
+  lint:
+    image: rust:1.97-bookworm
+    commands:
+      - |
+        set -e
+        mkdir -p .ci-status
+        chmod 777 .ci-status
+        echo running > .ci-status/lint
+        apt-get update
+        apt-get install -y --no-install-recommends protobuf-compiler cmake
+        rm -rf /var/lib/apt/lists/*
+        rustup component add rustfmt clippy
+        cargo fmt --all --check
+        cargo clippy --locked --workspace --all-targets -- -D warnings
+        echo success > .ci-status/lint
+
+  # ── Supply chain: advisories + licence allow-list + bans + sources (policy: deny.toml). ──
+  cargo-deny:
+    image: rust:1.97-bookworm
+    commands:
+      - |
+        set -e
+        mkdir -p .ci-status
+        chmod 777 .ci-status
+        echo running > .ci-status/deny
+        cargo install cargo-deny --version '^0.21' --locked
+        cargo deny --locked check advisories licenses bans sources
+        echo success > .ci-status/deny
+
+  # ── Secret scan of the checked-out tree (rules + exclusions: .gitleaks.toml). ──
+  gitleaks:
+    image: zricethezav/gitleaks:v8.21.2
+    commands:
+      - |
+        set -e
+        mkdir -p .ci-status
+        chmod 777 .ci-status
+        echo running > .ci-status/gitleaks
+        gitleaks dir . --config .gitleaks.toml --redact --no-banner --exit-code 1
+        echo success > .ci-status/gitleaks
+
+  # ── systemd-analyze security on both shipped units: exposure <= 1.5. ──
+  units:
+    image: debian:bookworm
+    commands:
+      - |
+        set -e
+        mkdir -p .ci-status
+        chmod 777 .ci-status
+        echo running > .ci-status/units
+        apt-get update
+        apt-get install -y --no-install-recommends systemd
+        sh scripts/ci/units-gate.sh deploy
+        echo success > .ci-status/units
+
+  sonar:
+    image: sonarsource/sonar-scanner-cli:11
+    depends_on: [test]
+    environment:
+      SONAR_HOST_URL: https://sonarqube.b-quik-connect.com
+      SONAR_TOKEN:
+        from_secret: SONAR_TOKEN
+    commands:
+      - |
+        set -e
+        echo running > .ci-status/sonar
+        echo "SonarQube at $${SONAR_HOST_URL}"
+        sonar-scanner -Dsonar.qualitygate.wait=true
+        echo success > .ci-status/sonar
+
+  # ── Image scan: build both linux/amd64 images once (same builder as build-and-push,
+  #    so its layers are reused there) and save them for Trivy. Pushes nothing. ──
+  image-scan-build:
+    image: docker:27-cli
+    depends_on: [lint]
+    commands:
+      - |
+        set -e
+        mkdir -p .ci-status
+        echo running > .ci-status/trivy
+        VERSION="$$(sh scripts/ci/image-version.sh)"
+        docker buildx create --use --name multiarch || docker buildx use multiarch
+        docker buildx inspect --bootstrap
+        for t in fbhub agent; do
+          docker buildx build \
+            --platform linux/amd64 \
+            -f Dockerfile \
+            --target "$${t}" \
+            --pull \
+            --build-arg VERSION="$${VERSION}" \
+            --output "type=docker,dest=image-scan-$${t}.tar" \
+            -t "filebrowser-agent-scan-$${t}:$${VERSION}" \
+            .
+        done
+
+  # ── HIGH/CRITICAL vulnerabilities with a fix fail the pipeline (exceptions: .trivyignore). ──
+  trivy:
+    image: aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+    depends_on: [image-scan-build]
+    commands:
+      - |
+        set -e
+        echo running > .ci-status/trivy
+        for t in fbhub agent; do
+          trivy image --input "image-scan-$${t}.tar" \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --ignorefile .trivyignore \
+            --exit-code 1 \
+            --no-progress
+        done
+        rm -f image-scan-*.tar
+        echo success > .ci-status/trivy
+
+  build-and-push:
+    image: docker:27-cli
+    depends_on: [test, lint, cargo-deny, gitleaks, units, sonar, trivy]
+    environment:
+      DOCKERHUB_USERNAME:
+        from_secret: DOCKERHUB_USERNAME
+      DOCKERHUB_TOKEN:
+        from_secret: DOCKERHUB_TOKEN
+      REGISTRY_NAMESPACE:
+        from_secret: REGISTRY_NAMESPACE
+    commands:
+      - |
+        set -e
+        echo running > .ci-status/build
+        echo running > .ci-status/publish
+        VERSION="$$(sh scripts/ci/image-version.sh)"
+        echo "Commit: $${CI_COMMIT_SHA}"
+        echo "VERSION=$${VERSION}"
+
+        echo "$${DOCKERHUB_TOKEN}" | docker login -u "$${DOCKERHUB_USERNAME}" --password-stdin
+
+        docker buildx create --use --name multiarch || docker buildx use multiarch
+        docker buildx inspect --bootstrap
+
+        # Both targets share the builder stage; the second build reuses its cache.
+        for pair in fbhub:fbhub agent:filebrowser-agent; do
+          target="$${pair%%:*}"
+          IMAGE_NAME="$${REGISTRY_NAMESPACE}/$${pair#*:}"
+          echo "IMAGE=$${IMAGE_NAME}:$${VERSION} (target $${target})"
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            -f Dockerfile \
+            --target "$${target}" \
+            --pull \
+            --build-arg VERSION="$${VERSION}" \
+            --sbom=true \
+            -t "$${IMAGE_NAME}:latest" \
+            -t "$${IMAGE_NAME}:$${VERSION}" \
+            --push \
+            .
+        done
+
+        echo success > .ci-status/build
+        echo success > .ci-status/publish
+
+  notify-discord:
+    image: curlimages/curl:8.7.1
+    depends_on: [test, lint, cargo-deny, gitleaks, units, sonar, trivy, build-and-push]
+    when:
+      status: [success, failure]
+    environment:
+      DISCORD_WEBHOOK:
+        from_secret: DISCORD_WEBHOOK
+      REGISTRY_NAMESPACE:
+        from_secret: REGISTRY_NAMESPACE
+    commands:
+      - |
+        set -e
+        export NOTIFY_SCOPE=pipeline
+        export IMAGE_NAME="$${REGISTRY_NAMESPACE}/filebrowser-agent"
+        export IMAGES_MD='`'"$${REGISTRY_NAMESPACE}"'/fbhub`, `'"$${REGISTRY_NAMESPACE}"'/filebrowser-agent`'
+        VERSION="$$(sh scripts/ci/image-version.sh)"
+        export VERSION
+        export TAGS_MD='`latest`, `'"$${VERSION}"'`'
+        export PLATFORMS_MD='`linux/amd64`, `linux/arm64`'
+        sh scripts/ci/notify-discord.sh
