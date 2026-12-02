@@ -423,6 +423,7 @@ are still built offline with `RELEASE_KEY=… scripts/package.sh`.
 Secrets: `SONAR_TOKEN`, `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`,
 `REGISTRY_NAMESPACE`, `DISCORD_WEBHOOK` (the same as filebrowser).
 
-filebrowser's own pipeline builds this repo at the revision its vendored
-`hub.proto` came from and runs its Go client against these binaries
-(`agents.TestRealFbhub`), so that revision must be pushed.
+filebrowser's pipeline does not build this repo. Its Go client's contract
+test against these binaries runs locally, from the filebrowser checkout:
+`FBHUB_BIN=…/target/debug/fbhub FBAGENT_BIN=…/target/debug/filebrowser-agent
+go test ./agents -run TestRealFbhub`.
